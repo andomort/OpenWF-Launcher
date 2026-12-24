@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "openwf-launcher"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes",
  "base64 0.22.1",

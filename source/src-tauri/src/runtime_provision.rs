@@ -521,6 +521,24 @@ fn tool_download_path(
         .join(name))
 }
 
+fn seven_zip_extract_args(
+    archive: &Path,
+    destination: &Path,
+    executable_file_name: &str,
+    library_file_name: &str,
+) -> Vec<String> {
+    vec![
+        "x".to_owned(),
+        archive.to_string_lossy().into_owned(),
+        format!("-o{}", destination.display()),
+        "-y".to_owned(),
+        "-bb0".to_owned(),
+        executable_file_name.to_owned(),
+        library_file_name.to_owned(),
+        "License.txt".to_owned(),
+    ]
+}
+
 fn stage_root_path(
     stage: &BootstrapStage,
     root_relative: &str,
@@ -1425,6 +1443,7 @@ pub(crate) async fn stage_bootstrap_runtime(
     }
 
     // 2. Real 7z.exe + 7z.dll extracted from the pinned official 7-Zip package.
+    let seven_archive = tool_download_path(root, &toolchain.seven_zip.archive)?;
     archives.push(
         acquire(
             root,
@@ -1434,7 +1453,23 @@ pub(crate) async fn stage_bootstrap_runtime(
             &toolchain.seven_zip.archive.url,
             toolchain.seven_zip.archive.size_bytes,
             &toolchain.seven_zip.archive.sha256,
-            &tool_download_path(root, &toolchain.seven_zip.archive)?,
+            &seven_archive,
+            handle,
+            &cancel,
+        )
+        .await?,
+    );
+    let seven_extractor = tool_download_path(root, &toolchain.seven_zip.bootstrap_extractor)?;
+    archives.push(
+        acquire(
+            root,
+            "sevenZipBootstrapExtractor",
+            "7-Zip 26.06 bootstrap extractor",
+            "acquiring_7zip_extractor",
+            &toolchain.seven_zip.bootstrap_extractor.url,
+            toolchain.seven_zip.bootstrap_extractor.size_bytes,
+            &toolchain.seven_zip.bootstrap_extractor.sha256,
+            &seven_extractor,
             handle,
             &cancel,
         )
@@ -1447,14 +1482,21 @@ pub(crate) async fn stage_bootstrap_runtime(
         None,
     );
     let seven_extract = stage_root.join("extract-7zip");
-    tar_extract(
-        &tool_download_path(root, &toolchain.seven_zip.archive)?,
+    fs::create_dir_all(&seven_extract).map_err(|error| {
+        failure(
+            "runtime_extract_failed",
+            format!("Could not create extraction folder for 7-Zip: {error}"),
+            true,
+        )
+    })?;
+    let mut extract_seven = hidden_command(&seven_extractor);
+    extract_seven.args(seven_zip_extract_args(
+        &seven_archive,
         &seven_extract,
-        &cancel,
-        "extracting 7-Zip",
-        &log_path,
-    )
-    .await?;
+        &toolchain.seven_zip.executable.file_name,
+        &toolchain.seven_zip.library.file_name,
+    ));
+    run_hidden(extract_seven, &cancel, "extracting 7-Zip", &log_path).await?;
     let seven_target = stage_root_path(&stage, &toolchain.seven_zip.extract_directory)?;
     fs::create_dir_all(&seven_target).map_err(|error| {
         failure(
@@ -1811,6 +1853,12 @@ fn planned_archives(
             sha256: toolchain.seven_zip.archive.sha256.clone(),
         },
         VerifiedArchive {
+            component: "sevenZipBootstrapExtractor".to_owned(),
+            url: toolchain.seven_zip.bootstrap_extractor.url.clone(),
+            bytes: toolchain.seven_zip.bootstrap_extractor.size_bytes,
+            sha256: toolchain.seven_zip.bootstrap_extractor.sha256.clone(),
+        },
+        VerifiedArchive {
             component: "sideloadify".to_owned(),
             url: toolchain.sideloadify.url.clone(),
             bytes: toolchain.sideloadify.size_bytes,
@@ -1841,7 +1889,7 @@ fn planned_archives(
 mod tests {
     use super::{
         copy_mongodb_cache_to_stage, load_bootstrap_config, planned_archives,
-        write_runtime_manifest,
+        seven_zip_extract_args, tool_download_path, write_runtime_manifest,
     };
     use crate::runtime_manifest::verify_runtime;
     use crate::toolchain::load_toolchain_policy;
@@ -1863,7 +1911,7 @@ mod tests {
         assert_eq!(config.mongo_db.version, "7.0.34");
         assert_eq!(config.mongo_db.size_bytes, 65_191_936);
         let plan = planned_archives(&config, &toolchain);
-        assert_eq!(plan.len(), 6);
+        assert_eq!(plan.len(), 7);
         for archive in &plan {
             assert!(archive.url.starts_with("https://"), "{}", archive.component);
             assert!(archive.bytes > 0, "{}", archive.component);
@@ -1882,6 +1930,59 @@ mod tests {
             toolchain.seven_zip.library.sha256,
             "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e"
         );
+    }
+
+    #[test]
+    fn seven_zip_bootstrap_extractor_plan_and_extraction_arguments_handle_spaces() {
+        let config = load_bootstrap_config().expect("valid bootstrap policy");
+        let toolchain = load_toolchain_policy().expect("valid toolchain policy");
+        let plan = planned_archives(&config, &toolchain);
+        let extractor = plan
+            .iter()
+            .find(|archive| archive.component == "sevenZipBootstrapExtractor")
+            .expect("bootstrap extractor is included in the verified archive plan");
+        assert_eq!(
+            extractor.url,
+            "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe"
+        );
+        assert_eq!(extractor.bytes, 600_064);
+        assert_eq!(
+            extractor.sha256,
+            "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc"
+        );
+
+        let root = std::env::temp_dir().join("OpenWF Games");
+        let extractor_path =
+            tool_download_path(&root, &toolchain.seven_zip.bootstrap_extractor).unwrap();
+        assert_eq!(
+            extractor_path,
+            root.join(r"Launcher\cache\runtime-download\7zr.exe")
+        );
+        assert!(!extractor_path.starts_with(root.join(r"Launcher\tools\7z")));
+        let archive_path = tool_download_path(&root, &toolchain.seven_zip.archive).unwrap();
+        let destination = root.join(r"Launcher\work\runtime\extract-7zip");
+        let args = seven_zip_extract_args(
+            &archive_path,
+            &destination,
+            &toolchain.seven_zip.executable.file_name,
+            &toolchain.seven_zip.library.file_name,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "x".to_owned(),
+                archive_path.to_string_lossy().into_owned(),
+                format!("-o{}", destination.display()),
+                "-y".to_owned(),
+                "-bb0".to_owned(),
+                "7z.exe".to_owned(),
+                "7z.dll".to_owned(),
+                "License.txt".to_owned(),
+            ]
+        );
+        assert!(args[1].contains("OpenWF Games"));
+        assert!(args[2].starts_with("-o"));
+        assert!(args[2].contains(r"\OpenWF Games\"));
     }
 
     #[test]

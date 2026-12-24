@@ -1320,7 +1320,7 @@ mod tests {
         let stage = stage_bootstrap_runtime(&root, &job)
             .await
             .expect("self-bootstrap stages from real upstream artifacts");
-        assert_eq!(stage.archives.len(), 6);
+        assert_eq!(stage.archives.len(), 7);
         assert!(stage.runtime.join("node/node.exe").is_file());
         assert!(
             stage
@@ -1341,6 +1341,13 @@ mod tests {
         assert!(runtime_is_valid(&root));
         assert!(layout.tools_dir().join("7z/7z.exe").is_file());
         assert!(layout.tools_dir().join("7z/7z.dll").is_file());
+        assert!(
+            layout
+                .runtime_download_cache_dir()
+                .join("7zr.exe")
+                .is_file()
+        );
+        assert!(!layout.tools_dir().join("7z/7zr.exe").exists());
         assert!(
             layout
                 .tools_dir()

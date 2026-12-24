@@ -51,6 +51,9 @@ pub struct PinnedCacheFile {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SevenZipPolicy {
+    /// Official standalone extractor used only during bootstrap. It stays in
+    /// the runtime download cache rather than being staged with the tools.
+    pub bootstrap_extractor: DownloadPolicy,
     /// Official 7-Zip package extracted without running its installer.
     pub archive: DownloadPolicy,
     pub extract_directory: String,
@@ -108,6 +111,10 @@ impl ToolchainPolicy {
             )));
         }
         validate_cache_path("7-Zip executable", &self.seven_zip_executable)?;
+        validate_download(
+            "7-Zip bootstrap extractor",
+            &self.seven_zip.bootstrap_extractor,
+        )?;
         validate_download("7-Zip archive", &self.seven_zip.archive)?;
         validate_cache_path(
             "7-Zip extraction directory",
@@ -277,6 +284,19 @@ mod tests {
         assert_eq!(policy.schema_version, TOOLCHAIN_SCHEMA_VERSION);
         assert_eq!(policy.seven_zip_executable, r"Launcher\tools\7z\7z.exe");
         assert_eq!(
+            policy.seven_zip.bootstrap_extractor.url,
+            "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe"
+        );
+        assert_eq!(policy.seven_zip.bootstrap_extractor.size_bytes, 600_064);
+        assert_eq!(
+            policy.seven_zip.bootstrap_extractor.sha256,
+            "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc"
+        );
+        assert_eq!(
+            policy.seven_zip.bootstrap_extractor.destination,
+            r"Launcher\cache\runtime-download\7zr.exe"
+        );
+        assert_eq!(
             policy.seven_zip.archive.url,
             "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe"
         );
@@ -304,6 +324,55 @@ mod tests {
         assert!(policy.sideloadify.url.starts_with("https://"));
         assert!(policy.bootstrapper.url.starts_with("https://"));
         assert!(policy.wimlib.archive.url.starts_with("https://"));
+    }
+
+    #[test]
+    fn bootstrap_extractor_validation_rejects_untrusted_or_unsafe_policies() {
+        let policy = load_toolchain_policy().expect("valid bundled toolchain policy");
+        policy
+            .validate()
+            .expect("bundled bootstrap extractor is valid");
+
+        let mut invalid = policy.clone();
+        invalid.seven_zip.bootstrap_extractor.url =
+            "http://github.com/ip7z/7zip/releases/download/26.06/7zr.exe".to_owned();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("7-Zip bootstrap extractor URL")
+        );
+
+        let mut invalid = policy.clone();
+        invalid.seven_zip.bootstrap_extractor.size_bytes = 0;
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("7-Zip bootstrap extractor must declare a non-zero download size")
+        );
+
+        let mut invalid = policy.clone();
+        invalid.seven_zip.bootstrap_extractor.sha256 = "not-a-sha256".to_owned();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("7-Zip bootstrap extractor SHA-256")
+        );
+
+        let mut invalid = policy.clone();
+        invalid.seven_zip.bootstrap_extractor.destination = r"..\7zr.exe".to_owned();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("7-Zip bootstrap extractor path must stay relative to the launcher root")
+        );
     }
 
     #[test]

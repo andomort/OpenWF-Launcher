@@ -2,6 +2,12 @@
   "schemaVersion": 1,
   "sevenZipExecutable": "Launcher\\tools\\7z\\7z.exe",
   "sevenZip": {
+    "bootstrapExtractor": {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe",
+      "sizeBytes": 600064,
+      "sha256": "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc",
+      "destination": "Launcher\\cache\\runtime-download\\7zr.exe"
+    },
     "archive": {
       "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe",
       "sizeBytes": 1659704,
