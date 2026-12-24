@@ -548,16 +548,33 @@ pub fn requires_chat_server(stable_id: &str) -> Result<bool, String> {
 
 /// Extra game arguments for the verified registry launch mode, if any.
 pub fn game_arguments(stable_id: &str, http_port: u16) -> Result<Vec<String>, String> {
+    game_arguments_for_host(stable_id, "127.0.0.1", http_port)
+}
+
+/// Extra game arguments for the verified registry launch mode, targeting the
+/// configured server host and HTTP port.
+pub fn game_arguments_for_host(
+    stable_id: &str,
+    server_host: &str,
+    http_port: u16,
+) -> Result<Vec<String>, String> {
     let Some(declaration) = declaration_for(stable_id)? else {
         return Ok(Vec::new());
     };
     let Some(mode) = &declaration.launch_mode else {
         return Ok(Vec::new());
     };
+    let port = http_port.to_string();
+    let loopback = "http://127.0.0.1:";
+    let configured = format!("http://{server_host}:");
     Ok(mode
         .arguments
         .iter()
-        .map(|argument| argument.replace("{httpPort}", &http_port.to_string()))
+        .map(|argument| {
+            argument
+                .replace("{httpPort}", &port)
+                .replace(loopback, &configured)
+        })
         .collect())
 }
 

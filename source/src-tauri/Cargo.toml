@@ -1,6 +1,6 @@
 [package]
 name = "openwf-launcher"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unofficial portable Windows installer and launcher for archived Warframe versions through OpenWF."
 authors = ["OpenWF-Launcher contributors"]
 edition = "2024"

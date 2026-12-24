@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use openwf_core::runtime::{
-    ClientConfigError, LocalEndpoints, merge_local_client_config, read_client_quick_settings,
+    ClientConfigError, LocalEndpoints, merge_external_client_config, merge_local_client_config,
+    read_client_quick_settings, read_external_server_target,
 };
 use thiserror::Error;
 use tokio::process::{Child as ServerChild, Command as ServerCommand};
@@ -81,7 +82,7 @@ try {
 }
 "#;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct LaunchOptions {
     /// Show SpaceNinjaServer in its own console window. When false (default),
     /// stdout/stderr are appended to the runtime service logs instead.
@@ -89,6 +90,19 @@ pub struct LaunchOptions {
     /// Set only after the user was explicitly warned that this historical
     /// build requires the optional local Chat server.
     pub allow_missing_chat_server: bool,
+    /// Start the bundled local SpaceNinjaServer. When false, launch only the
+    /// game against the server configured in OpenWF\Client Config.json.
+    pub start_local_server: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            show_server_console: false,
+            allow_missing_chat_server: false,
+            start_local_server: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -131,18 +145,18 @@ impl Drop for ServerFallbackGuard {
 #[derive(Debug)]
 pub struct ManagedLaunch {
     game: GameChild,
-    server: ServerChild,
+    server: Option<ServerChild>,
     /// PowerShell Get-Content viewer for the server log in visible-console mode.
     console_viewer: Option<ServerChild>,
     pub profile_directory: PathBuf,
     /// Persistent SpaceNinjaServer database/config root, outside game versions.
     pub server_data_directory: PathBuf,
     /// Effective loopback HTTP port configured for this launch.
-    pub http_port: u16,
+    http_port: Option<u16>,
     /// Effective loopback HTTPS port configured for this launch.
-    pub https_port: u16,
-    pub http_endpoint: String,
-    pub https_endpoint: String,
+    https_port: Option<u16>,
+    http_endpoint: Option<String>,
+    https_endpoint: Option<String>,
     log_pumps: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
     fallback_guard: Option<ServerFallbackGuard>,
     started_at: std::time::Instant,
@@ -159,7 +173,28 @@ impl ManagedLaunch {
     }
 
     pub fn server_pid(&self) -> Option<u32> {
-        self.server.id()
+        self.server.as_ref().and_then(|server| server.id())
+    }
+
+    /// True when this launch owns a bundled SpaceNinjaServer process.
+    pub fn server_managed(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub fn http_port(&self) -> Option<u16> {
+        self.http_port
+    }
+
+    pub fn https_port(&self) -> Option<u16> {
+        self.https_port
+    }
+
+    pub fn http_endpoint(&self) -> Option<&str> {
+        self.http_endpoint.as_deref()
+    }
+
+    pub fn https_endpoint(&self) -> Option<&str> {
+        self.https_endpoint.as_deref()
     }
 
     fn observe_game_exit(&mut self) {
@@ -170,11 +205,15 @@ impl ManagedLaunch {
         }
     }
 
-    /// True while both processes are still present. Does not modify them.
+    /// True while the owned game is running and, for local-server sessions,
+    /// while the SpaceNinjaServer child is also still present. Does not modify them.
     pub fn is_running(&mut self) -> bool {
         self.observe_game_exit();
         let game_running = self.game_exit_code.is_none();
-        let server_running = matches!(self.server.try_wait(), Ok(None));
+        let server_running = match self.server.as_mut() {
+            Some(server) => matches!(server.try_wait(), Ok(None)),
+            None => true,
+        };
         game_running && server_running
     }
 
@@ -200,7 +239,7 @@ impl ManagedLaunch {
     pub async fn stop(self) {
         let ManagedLaunch {
             mut game,
-            mut server,
+            server,
             mut console_viewer,
             log_pumps: pumps,
             fallback_guard,
@@ -214,8 +253,10 @@ impl ManagedLaunch {
         let _ = game.try_wait();
         let _ = game.kill();
         let _ = tokio::task::spawn_blocking(move || game.wait()).await;
-        let _ = server.kill().await;
-        let _ = server.wait().await;
+        if let Some(mut server) = server {
+            let _ = server.kill().await;
+            let _ = server.wait().await;
+        }
         if let Some(mut viewer) = console_viewer.take() {
             let _ = viewer.kill().await;
             let _ = viewer.wait().await;
@@ -244,14 +285,37 @@ pub(crate) fn test_managed_launch(
     }
     ManagedLaunch {
         game,
-        server,
+        server: Some(server),
         console_viewer: viewer,
         profile_directory: PathBuf::from("test-profile"),
         server_data_directory: PathBuf::from("test-ServerData"),
-        http_port: 18080,
-        https_port: 18444,
-        http_endpoint: "http://127.0.0.1:18080".to_owned(),
-        https_endpoint: "https://127.0.0.1:18444".to_owned(),
+        http_port: Some(18080),
+        https_port: Some(18444),
+        http_endpoint: Some("http://127.0.0.1:18080".to_owned()),
+        https_endpoint: Some("https://127.0.0.1:18444".to_owned()),
+        log_pumps: Vec::new(),
+        fallback_guard: None,
+        started_at: std::time::Instant::now(),
+        game_exit_code: None,
+        _job: job,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_client_only_launch(game: GameChild) -> ManagedLaunch {
+    let job = ProcessJob::kill_on_close().expect("test process job");
+    job.assign(game.as_raw_handle())
+        .expect("assign test game process");
+    ManagedLaunch {
+        game,
+        server: None,
+        console_viewer: None,
+        profile_directory: PathBuf::from("test-profile"),
+        server_data_directory: PathBuf::from("test-ServerData"),
+        http_port: None,
+        https_port: None,
+        http_endpoint: None,
+        https_endpoint: None,
         log_pumps: Vec::new(),
         fallback_guard: None,
         started_at: std::time::Instant::now(),
@@ -308,23 +372,103 @@ fn require_directory(path: &Path, label: &str) -> Result<(), LaunchError> {
     Ok(())
 }
 
-/// Validate paths and merge only the launcher-owned Bootstrapper routing
-/// settings. Existing manual preferences and the stored autologin hash are
-/// preserved; an unchanged file is not written or reformatted.
-pub struct LaunchGameConfiguration {
-    pub endpoints: LocalEndpoints,
-    pub arguments: Vec<String>,
-    pub executable_name: String,
+fn ensure_normal_launch_directory(
+    path: &Path,
+    label: &str,
+    create: bool,
+) -> Result<(), LaunchError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.file_type().is_dir()
+                && !crate::file_ops::is_forbidden_link_reparse(path, &metadata) =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(LaunchError::InvalidLayout(format!(
+            "{label} is not a normal directory: {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Err(LaunchError::InvalidLayout(format!(
+                    "missing {label}: {}",
+                    path.display()
+                )));
+            }
+            fs::create_dir(path)
+                .map_err(|error| LaunchError::Prepare(format!("create {label}: {error}")))?;
+            match fs::symlink_metadata(path) {
+                Ok(metadata)
+                    if metadata.file_type().is_dir()
+                        && !crate::file_ops::is_forbidden_link_reparse(path, &metadata) =>
+                {
+                    Ok(())
+                }
+                Ok(_) => Err(LaunchError::InvalidLayout(format!(
+                    "{label} is not a normal directory: {}",
+                    path.display()
+                ))),
+                Err(error) => Err(LaunchError::InvalidLayout(format!(
+                    "inspect {label}: {error}"
+                ))),
+            }
+        }
+        Err(error) => Err(LaunchError::InvalidLayout(format!(
+            "inspect {label}: {error}"
+        ))),
+    }
 }
 
-/// Validate launch files, merge local routing, and resolve any explicit
-/// historical launch arguments without starting a process.
-pub fn prepare_game_launch(
+fn read_normal_launch_config(path: &Path) -> Result<Option<Vec<u8>>, LaunchError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.file_type().is_file()
+                && !crate::file_ops::is_forbidden_link_reparse(path, &metadata) =>
+        {
+            fs::read(path).map(Some).map_err(|error| {
+                LaunchError::Prepare(format!("read existing client config: {error}"))
+            })
+        }
+        Ok(_) => Err(LaunchError::InvalidLayout(format!(
+            "Client Config.json is not a normal file: {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(LaunchError::InvalidLayout(format!(
+            "inspect Client Config.json: {error}"
+        ))),
+    }
+}
+
+fn prepare_launch_config_target(
     instance_directory: &Path,
     profile_directory: &Path,
-    http_port: u16,
-    https_port: u16,
-) -> Result<LaunchGameConfiguration, LaunchError> {
+) -> Result<(PathBuf, Option<Vec<u8>>), LaunchError> {
+    ensure_normal_launch_directory(instance_directory, "installed build directory", false)?;
+    if !profile_directory.is_absolute() {
+        return Err(LaunchError::InvalidLayout(
+            "profile directory must be absolute".to_owned(),
+        ));
+    }
+    fs::create_dir_all(profile_directory)
+        .map_err(|error| LaunchError::Prepare(format!("create profile directory: {error}")))?;
+    let openwf = instance_directory.join("OpenWF");
+    ensure_normal_launch_directory(&openwf, "OpenWF directory", true)?;
+    let config_path = openwf.join("Client Config.json");
+    let existing = read_normal_launch_config(&config_path)?;
+    Ok((config_path, existing))
+}
+
+fn validate_launch_instance_files(
+    instance_directory: &Path,
+) -> Result<
+    (
+        crate::installed_manifest::InstalledManifest,
+        Option<crate::user_install_import::SpecialRuntime>,
+    ),
+    LaunchError,
+> {
+    ensure_normal_launch_directory(instance_directory, "installed build directory", false)?;
     let manifest =
         crate::installed_manifest::load_manifest(instance_directory).map_err(|error| {
             LaunchError::InvalidLayout(format!("installed integrity record: {error}"))
@@ -341,32 +485,59 @@ pub fn prepare_game_launch(
         &manifest.target_version,
     )
     .map_err(LaunchError::InvalidLayout)?;
-    if let Some(runtime) = special_runtime {
+    if let Some(runtime) = &special_runtime {
         for file in &runtime.files {
             require_file(&instance_directory.join(&file.name), &runtime.label)?;
         }
     }
-    if !profile_directory.is_absolute() {
-        return Err(LaunchError::InvalidLayout(
-            "profile directory must be absolute".to_owned(),
-        ));
-    }
+    Ok((manifest, special_runtime.cloned()))
+}
+
+fn render_runtime_argument(
+    argument: &str,
+    server_host: &str,
+    http_port: u16,
+    language: &str,
+    fullscreen: &str,
+) -> String {
+    argument
+        .replace("{httpPort}", &http_port.to_string())
+        .replace("{language}", language)
+        .replace("{fullscreen}", fullscreen)
+        .replace("{serverHost}", server_host)
+        .replace("http://127.0.0.1:", &format!("http://{server_host}:"))
+}
+
+/// Validate paths and merge only the launcher-owned Bootstrapper routing
+/// settings. Existing manual preferences and the stored autologin hash are
+/// preserved; an unchanged file is not written or reformatted.
+pub struct LaunchGameConfiguration {
+    pub endpoints: LocalEndpoints,
+    pub arguments: Vec<String>,
+    pub executable_name: String,
+}
+
+/// Validated routing and arguments for a client-only launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalGameConfiguration {
+    pub server_host: String,
+    pub http_port: u16,
+    pub arguments: Vec<String>,
+    pub executable_name: String,
+}
+
+/// Validate launch files, merge local routing, and resolve any explicit
+/// historical launch arguments without starting a process.
+pub fn prepare_game_launch(
+    instance_directory: &Path,
+    profile_directory: &Path,
+    http_port: u16,
+    https_port: u16,
+) -> Result<LaunchGameConfiguration, LaunchError> {
+    let (manifest, special_runtime) = validate_launch_instance_files(instance_directory)?;
+    let (config_path, existing) =
+        prepare_launch_config_target(instance_directory, profile_directory)?;
     let endpoints = LocalEndpoints::loopback(http_port, https_port)?;
-    fs::create_dir_all(profile_directory)
-        .map_err(|error| LaunchError::Prepare(format!("create profile directory: {error}")))?;
-    let openwf = instance_directory.join("OpenWF");
-    fs::create_dir_all(&openwf)
-        .map_err(|error| LaunchError::Prepare(format!("create OpenWF directory: {error}")))?;
-    let config_path = openwf.join("Client Config.json");
-    let existing = match fs::read(&config_path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(LaunchError::Prepare(format!(
-                "read existing client config: {error}"
-            )));
-        }
-    };
     let merged = merge_local_client_config(existing.as_deref(), profile_directory, &endpoints)?;
     if merged.changed {
         crate::file_ops::atomic_write(&config_path, &merged.bytes)
@@ -399,15 +570,83 @@ pub fn prepare_game_launch(
                 "0"
             };
             arguments.extend(runtime.launch_arguments.iter().map(|argument| {
-                argument
-                    .replace("{httpPort}", &endpoints.http_port.to_string())
-                    .replace("{language}", &language)
-                    .replace("{fullscreen}", fullscreen)
+                render_runtime_argument(
+                    argument,
+                    &endpoints.server_host,
+                    endpoints.http_port,
+                    &language,
+                    fullscreen,
+                )
             }));
         }
     }
     Ok(LaunchGameConfiguration {
         endpoints,
+        arguments,
+        executable_name: manifest.executable_name,
+    })
+}
+
+/// Validate an installed build and prepare a client-only launch without
+/// reading or changing local SpaceNinjaServer, ServerData, or game saves.
+/// Only `forced_profile_dir` is managed in Client Config.json; the user's
+/// remote server host, ports, autologin data, and all other keys stay intact.
+pub(crate) fn prepare_external_game_launch(
+    instance_directory: &Path,
+    profile_directory: &Path,
+) -> Result<ExternalGameConfiguration, LaunchError> {
+    let (manifest, special_runtime) = validate_launch_instance_files(instance_directory)?;
+    let (config_path, existing) =
+        prepare_launch_config_target(instance_directory, profile_directory)?;
+    let merged = merge_external_client_config(existing.as_deref(), profile_directory)?;
+    if merged.changed {
+        crate::file_ops::atomic_write(&config_path, &merged.bytes)
+            .map_err(|error| LaunchError::Prepare(format!("write client config: {error}")))?;
+    }
+    let target = read_external_server_target(Some(&merged.bytes))?;
+    let mut arguments = crate::legacy_fixes::game_arguments_for_host(
+        &manifest.catalog_id,
+        &target.server_host,
+        target.http_port,
+    )
+    .map_err(LaunchError::InvalidLayout)?;
+    if let Some(runtime) = special_runtime {
+        if runtime.launch_arguments.is_empty() {
+            arguments.push(format!("-owfServerHost:{}", target.server_host));
+            arguments.push(format!("-owfHttpPort:{}", target.http_port));
+        } else {
+            let settings = read_client_quick_settings(Some(&merged.bytes))?;
+            let raw: serde_json::Value = serde_json::from_slice(&merged.bytes)
+                .map_err(|error| ClientConfigError::InvalidJson(error.to_string()))?;
+            let explicit_language = raw
+                .get("fallback_language")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty());
+            let language = if explicit_language {
+                settings.fallback_language.clone()
+            } else {
+                "ru".to_owned()
+            };
+            let fullscreen = if settings.fallback_window_mode == 1 {
+                "1"
+            } else {
+                "0"
+            };
+            arguments.extend(runtime.launch_arguments.iter().map(|argument| {
+                render_runtime_argument(
+                    argument,
+                    &target.server_host,
+                    target.http_port,
+                    &language,
+                    fullscreen,
+                )
+            }));
+        }
+    }
+    Ok(ExternalGameConfiguration {
+        server_host: target.server_host,
+        http_port: target.http_port,
         arguments,
         executable_name: manifest.executable_name,
     })
@@ -502,8 +741,6 @@ pub async fn launch_local_with_options(
             "server directory is not <launcher>\\OpenWF-Core\\SpaceNinjaServer".to_owned(),
         ));
     }
-    crate::server_data::recover_server_fallback_label(launcher_root)
-        .map_err(|error| LaunchError::Prepare(error.to_string()))?;
     let running = running_external_warframe_processes(launcher_root)
         .map_err(|error| LaunchError::LiveGuard(error.to_string()))?;
     if !running.is_empty() {
@@ -511,6 +748,37 @@ pub async fn launch_local_with_options(
             describe_running_warframes(&running),
         ));
     }
+    if !options.start_local_server {
+        let external = prepare_external_game_launch(instance_directory, profile_directory)?;
+        let job = ProcessJob::kill_on_close().map_err(|error| {
+            LaunchError::Prepare(format!("create process ownership job: {error}"))
+        })?;
+        let game = spawn_game_for_job(
+            instance_directory,
+            &external.executable_name,
+            &external.arguments,
+            &job,
+        )
+        .await?;
+        return Ok(ManagedLaunch {
+            game,
+            server: None,
+            console_viewer: None,
+            profile_directory: profile_directory.to_owned(),
+            server_data_directory: LauncherLayout::new(launcher_root).server_data_dir(),
+            http_port: None,
+            https_port: None,
+            http_endpoint: None,
+            https_endpoint: None,
+            log_pumps: Vec::new(),
+            fallback_guard: None,
+            started_at: std::time::Instant::now(),
+            game_exit_code: None,
+            _job: job,
+        });
+    }
+    crate::server_data::recover_server_fallback_label(launcher_root)
+        .map_err(|error| LaunchError::Prepare(error.to_string()))?;
     require_file(node_executable, "bundled Node executable")?;
     require_directory(server_directory, "SpaceNinjaServer directory")?;
     require_file(
@@ -656,49 +924,66 @@ pub async fn launch_local_with_options(
     )
     .await?;
 
-    let game_executable = instance_directory.join(&launch_configuration.executable_name);
-    let mut game_command = GameCommand::new(&game_executable);
-    game_command
-        .args(&launch_configuration.arguments)
-        .current_dir(instance_directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let game = match game_command.spawn() {
+    let game = match spawn_game_for_job(
+        instance_directory,
+        &launch_configuration.executable_name,
+        &launch_configuration.arguments,
+        &job,
+    )
+    .await
+    {
         Ok(game) => game,
         Err(error) => {
             let _ = server.kill().await;
             let _ = server.wait().await;
-            return Err(LaunchError::GameStart(error.to_string()));
+            return Err(error);
         }
     };
-    if let Err(error) = job.assign(game.as_raw_handle()) {
-        let mut game = game;
-        let _ = game.kill();
-        let _ = tokio::task::spawn_blocking(move || game.wait()).await;
-        let _ = server.kill().await;
-        let _ = server.wait().await;
-        return Err(LaunchError::Prepare(format!(
-            "assign game to ownership job: {error}"
-        )));
-    }
 
     Ok(ManagedLaunch {
         game,
-        server,
+        server: Some(server),
         console_viewer,
         profile_directory: profile_directory.to_owned(),
         server_data_directory: server_data.data_root,
-        http_port: config.http_port,
-        https_port: config.https_port,
-        http_endpoint,
-        https_endpoint: format!("https://127.0.0.1:{}", config.https_port),
+        http_port: Some(config.http_port),
+        https_port: Some(config.https_port),
+        http_endpoint: Some(http_endpoint),
+        https_endpoint: Some(format!("https://127.0.0.1:{}", config.https_port)),
         log_pumps,
         fallback_guard,
         started_at: std::time::Instant::now(),
         game_exit_code: None,
         _job: job,
     })
+}
+
+async fn spawn_game_for_job(
+    instance_directory: &Path,
+    executable_name: &str,
+    arguments: &[String],
+    job: &ProcessJob,
+) -> Result<GameChild, LaunchError> {
+    let game_executable = instance_directory.join(executable_name);
+    let mut game_command = GameCommand::new(&game_executable);
+    game_command
+        .args(arguments)
+        .current_dir(instance_directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let game = game_command
+        .spawn()
+        .map_err(|error| LaunchError::GameStart(error.to_string()))?;
+    if let Err(error) = job.assign(game.as_raw_handle()) {
+        let mut game = game;
+        let _ = game.kill();
+        let _ = tokio::task::spawn_blocking(move || game.wait()).await;
+        return Err(LaunchError::Prepare(format!(
+            "assign game to ownership job: {error}"
+        )));
+    }
+    Ok(game)
 }
 
 fn spawn_console_viewer(
@@ -944,7 +1229,11 @@ mod tests {
     use std::path::Path;
     use tempfile::tempdir;
 
-    use super::{LaunchError, classify_server_exit, prepare_client_config};
+    use super::{
+        LaunchError, LaunchOptions, classify_server_exit, launch_local_with_options,
+        prepare_client_config, prepare_external_game_launch,
+    };
+    use crate::layout::LauncherLayout;
     use crate::server_data::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT};
 
     #[test]
@@ -1208,5 +1497,290 @@ mod tests {
         other.catalog_id = "steam:7091405412400346572".to_owned();
         other.target_version = "14.0.0".to_owned();
         assert_eq!(super::chat_server_warning(root.path(), &other), None);
+    }
+
+    fn write_launch_manifest(
+        instance: &Path,
+        catalog_id: &str,
+        target_version: &str,
+        executable_name: &str,
+        bootstrapper_dll: Option<&str>,
+    ) {
+        let metadata = crate::installed_manifest::ManifestWriteMetadata {
+            executable_name,
+            supported_languages: &[],
+            supported_graphics_drivers: &[],
+            install_kind: crate::installed_manifest::INSTALL_KIND_CATALOG,
+        };
+        crate::installed_manifest::write_staged_manifest_with_metadata(
+            instance,
+            catalog_id,
+            target_version,
+            bootstrapper_dll,
+            "external-launch-test",
+            "",
+            &[],
+            &metadata,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn external_launch_preserves_remote_client_config_and_does_not_touch_server_data() {
+        let root = tempdir().expect("tempdir");
+        let instance = root.path().join("Games/build");
+        let profile = root.path().join("profiles/external");
+        let openwf = instance.join("OpenWF");
+        std::fs::create_dir_all(&openwf).unwrap();
+        std::fs::write(instance.join("Warframe.x64.exe"), b"placeholder").unwrap();
+        std::fs::write(instance.join("dwmapi.dll"), b"placeholder").unwrap();
+        let original_config = r#"{
+  "server_host": "play.example.test",
+  "http_port": 18080,
+  "https_port": 18443,
+  "autologin_password": "manual-whirlpool-hash",
+  "auto_start_scripts": ["Manual.lua"],
+  "manual_note": "keep me",
+  "forced_profile_dir": "E:\\Old\\profile"
+}"#;
+        let config_path = openwf.join("Client Config.json");
+        std::fs::write(&config_path, original_config).unwrap();
+        let server_config = root.path().join("OpenWF-Core/ServerData/config.json");
+        std::fs::create_dir_all(server_config.parent().unwrap()).unwrap();
+        std::fs::write(&server_config, b"server-data-sentinel").unwrap();
+        write_launch_manifest(
+            &instance,
+            "patch:44.1.4.1",
+            "44.1.4.1",
+            "Warframe.x64.exe",
+            Some("dwmapi.dll"),
+        );
+
+        let prepared = prepare_external_game_launch(&instance, &profile).unwrap();
+        assert_eq!(prepared.server_host, "play.example.test");
+        assert_eq!(prepared.http_port, 18080);
+        assert!(prepared.arguments.is_empty());
+        assert_eq!(prepared.executable_name, "Warframe.x64.exe");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed["server_host"], "play.example.test");
+        assert_eq!(parsed["http_port"], 18080);
+        assert_eq!(parsed["https_port"], 18443);
+        assert_eq!(parsed["autologin_password"], "manual-whirlpool-hash");
+        assert_eq!(
+            parsed["auto_start_scripts"],
+            serde_json::json!(["Manual.lua"])
+        );
+        assert_eq!(parsed["manual_note"], "keep me");
+        assert_eq!(
+            parsed["forced_profile_dir"],
+            profile.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            std::fs::read(&server_config).unwrap(),
+            b"server-data-sentinel",
+            "client-only configuration must not read or rewrite ServerData"
+        );
+        assert!(!root.path().join("ServerData").exists());
+        let first_bytes = std::fs::read(&config_path).unwrap();
+        prepare_external_game_launch(&instance, &profile).unwrap();
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            first_bytes,
+            "an already routed Client Config.json must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn external_launch_renders_remote_host_and_port_for_legacy_and_special_runtimes() {
+        let root = tempdir().expect("tempdir");
+        let profile = root.path().join("profiles/external");
+
+        let legacy = root.path().join("Games/legacy");
+        std::fs::create_dir_all(legacy.join("OpenWF")).unwrap();
+        std::fs::write(legacy.join("Warframe.x64.exe"), b"placeholder").unwrap();
+        std::fs::write(
+            legacy.join("OpenWF/Client Config.json"),
+            br#"{"server_host":"play.example.test","http_port":18080,"https_port":18443}"#,
+        )
+        .unwrap();
+        write_launch_manifest(
+            &legacy,
+            "steam:9176710083987114410",
+            "7.3.0",
+            "Warframe.x64.exe",
+            None,
+        );
+        let prepared = prepare_external_game_launch(&legacy, &profile).unwrap();
+        assert_eq!(
+            prepared.arguments,
+            vec!["-webserver:http://play.example.test:18080/api/".to_owned()]
+        );
+
+        let special = root.path().join("Games/special");
+        std::fs::create_dir_all(special.join("OpenWF")).unwrap();
+        std::fs::write(special.join("Warframe.exe"), b"placeholder").unwrap();
+        std::fs::write(
+            special.join("OpenWF/Client Config.json"),
+            br#"{"server_host":"192.0.2.25","http_port":18082,"https_port":18443,"fallback_language":"fr","fallback_windowMode":1}"#,
+        )
+        .unwrap();
+        write_launch_manifest(&special, "user:5.1.0", "5.1.0", "Warframe.exe", None);
+        let prepared = prepare_external_game_launch(&special, &profile).unwrap();
+        assert_eq!(
+            prepared.arguments,
+            vec![
+                "-webserver:http://192.0.2.25:18082/api/".to_owned(),
+                "-language:fr".to_owned(),
+                "-fullscreen:1".to_owned(),
+            ]
+        );
+
+        let old_special = root.path().join("Games/old-special");
+        std::fs::create_dir_all(old_special.join("OpenWF")).unwrap();
+        std::fs::write(old_special.join("Warframe.exe"), b"placeholder").unwrap();
+        std::fs::write(old_special.join("version.dll"), b"placeholder").unwrap();
+        std::fs::write(old_special.join("32-bitstrapper.asi"), b"placeholder").unwrap();
+        std::fs::write(
+            old_special.join("OpenWF/Client Config.json"),
+            br#"{"server_host":"192.0.2.26","http_port":18083,"https_port":18443}"#,
+        )
+        .unwrap();
+        write_launch_manifest(
+            &old_special,
+            "user:13.1.1",
+            "13.1.1",
+            "Warframe.exe",
+            Some("version.dll"),
+        );
+        let prepared = prepare_external_game_launch(&old_special, &profile).unwrap();
+        assert_eq!(
+            prepared.arguments,
+            vec![
+                "-owfServerHost:192.0.2.26".to_owned(),
+                "-owfHttpPort:18083".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_only_launch_still_blocks_when_live_retail_warframe_is_running() {
+        let root = tempdir().expect("tempdir");
+        let fake_retail = root.path().join("retail").join("Warframe.exe");
+        std::fs::create_dir_all(fake_retail.parent().unwrap()).unwrap();
+        let system_ping = std::path::PathBuf::from(
+            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+        )
+        .join("System32")
+        .join("ping.exe");
+        std::fs::copy(&system_ping, &fake_retail).expect("copy ping as synthetic retail Warframe");
+        let mut retail = std::process::Command::new(&fake_retail)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn synthetic retail Warframe");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let launcher_root = root.path().join("launcher");
+        let layout = LauncherLayout::new(&launcher_root);
+        let instance = layout.games_dir().join("not-reached");
+        let result = launch_local_with_options(
+            &instance,
+            &root.path().join("profile"),
+            &layout.node_exe(),
+            &layout.server_dir(),
+            &layout.runtime_logs_dir(),
+            std::time::Duration::from_secs(1),
+            LaunchOptions {
+                start_local_server: false,
+                ..LaunchOptions::default()
+            },
+        )
+        .await;
+        let _ = retail.kill();
+        let _ = retail.wait();
+        let error = result.expect_err("live retail Warframe must block client-only launch");
+        assert!(
+            matches!(error, LaunchError::LiveWarframeRunning(_)),
+            "unexpected launch error: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "create junction fixture");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_launch_rejects_junctioned_instance_openwf_and_config_paths() {
+        let root = tempdir().expect("tempdir");
+        let profile = root.path().join("profiles/external");
+
+        let outside_instance = root.path().join("outside-instance");
+        std::fs::create_dir_all(&outside_instance).unwrap();
+        std::fs::write(outside_instance.join("Warframe.x64.exe"), b"placeholder").unwrap();
+        write_launch_manifest(
+            &outside_instance,
+            "patch:44.1.4.1",
+            "44.1.4.1",
+            "Warframe.x64.exe",
+            None,
+        );
+        let linked_instance = root.path().join("Games").join("linked-instance");
+        std::fs::create_dir_all(linked_instance.parent().unwrap()).unwrap();
+        make_junction(&linked_instance, &outside_instance);
+        let error = prepare_external_game_launch(&linked_instance, &profile).unwrap_err();
+        assert!(matches!(error, LaunchError::InvalidLayout(_)), "{error}");
+        assert!(!outside_instance.join("OpenWF").exists());
+        std::fs::remove_dir(&linked_instance).unwrap();
+
+        let instance = root.path().join("Games").join("linked-openwf");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::fs::write(instance.join("Warframe.x64.exe"), b"placeholder").unwrap();
+        write_launch_manifest(
+            &instance,
+            "patch:44.1.4.1",
+            "44.1.4.1",
+            "Warframe.x64.exe",
+            None,
+        );
+        let outside_openwf = root.path().join("outside-openwf");
+        std::fs::create_dir_all(&outside_openwf).unwrap();
+        let remote_config =
+            br#"{"server_host":"remote.example.test","http_port":18080,"https_port":18443}"#;
+        std::fs::write(outside_openwf.join("Client Config.json"), remote_config).unwrap();
+        let openwf_junction = instance.join("OpenWF");
+        make_junction(&openwf_junction, &outside_openwf);
+        let error = prepare_external_game_launch(&instance, &profile).unwrap_err();
+        assert!(matches!(error, LaunchError::InvalidLayout(_)), "{error}");
+        assert_eq!(
+            std::fs::read(outside_openwf.join("Client Config.json")).unwrap(),
+            remote_config
+        );
+        std::fs::remove_dir(&openwf_junction).unwrap();
+
+        let config_target = root.path().join("outside-config-link");
+        std::fs::create_dir_all(&config_target).unwrap();
+        std::fs::write(config_target.join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir_all(instance.join("OpenWF")).unwrap();
+        let config_junction = instance.join("OpenWF").join("Client Config.json");
+        make_junction(&config_junction, &config_target);
+        let error = prepare_external_game_launch(&instance, &profile).unwrap_err();
+        assert!(matches!(error, LaunchError::InvalidLayout(_)), "{error}");
+        assert_eq!(
+            std::fs::read(config_target.join("keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(!config_target.join("Client Config.json").exists());
+        std::fs::remove_dir(&config_junction).unwrap();
     }
 }

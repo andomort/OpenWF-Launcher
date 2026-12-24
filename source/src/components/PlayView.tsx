@@ -154,6 +154,7 @@ export function PlayView({
   const [games, setGames] = useState<InstalledInstance[]>([]);
   const [candidates, setCandidates] = useState<InstallCandidate[]>([]);
   const [runtime, setRuntime] = useState<RuntimeSetupStatus | null>(null);
+  const [autoStartServer, setAutoStartServer] = useState(true);
   const [prerequisiteStatus, setPrerequisiteStatus] =
     useState<WindowsPrerequisiteStatus | null>(null);
   const [installingPrerequisites, setInstallingPrerequisites] = useState(false);
@@ -229,15 +230,23 @@ export function PlayView({
   const reload = useCallback(async () => {
     const request = ++reloadRequestRef.current;
     try {
-      const [installed, current, plans, runtimeStatus, savedLocation, prerequisites] =
-        await Promise.all([
-          listInstalled(),
-          sessionStatus(),
-          listInstallPlans(),
-          getRuntimeSetupStatus(),
-          getLauncherLocation(),
-          checkWindowsPrerequisites(),
-        ]);
+      const [
+        installed,
+        current,
+        plans,
+        runtimeStatus,
+        savedLocation,
+        prerequisites,
+        preferences,
+      ] = await Promise.all([
+        listInstalled(),
+        sessionStatus(),
+        listInstallPlans(),
+        getRuntimeSetupStatus(),
+        getLauncherLocation(),
+        checkWindowsPrerequisites(),
+        getPreferences(),
+      ]);
       if (request !== reloadRequestRef.current) return;
       setGames(installed);
       setSession(current);
@@ -255,6 +264,7 @@ export function PlayView({
         ),
       );
       setRuntime(runtimeStatus);
+      setAutoStartServer(preferences.autoStartServer !== false);
       setPrerequisiteStatus(prerequisites);
       setLocation(savedLocation);
       if (keptBaseCacheBytesRef.current !== null) {
@@ -412,6 +422,7 @@ export function PlayView({
   ]);
   const working = job?.status === "running" || busyId !== null || installingPrerequisites;
   const runtimeReady = runtime?.installed === true;
+  const launchRuntimeReady = runtimeReady || !autoStartServer;
   const missingPrerequisites = prerequisiteStatus?.missing ?? [];
   const onlyBaseRuntimeMissing =
     missingPrerequisites.length === 1 &&
@@ -440,7 +451,7 @@ export function PlayView({
     setPendingDowngrade(null);
     setPortRetry(null);
     return runAction(`launch:${instanceId}`, async () => {
-      if (choice === null) {
+      if (choice === null && autoStartServer) {
         const compatibility = await getPlayerDataCompatibility(gameVersion);
         if (compatibility.relation === "downgrade") {
           setPendingDowngrade({ instanceId, compatibility });
@@ -769,7 +780,7 @@ export function PlayView({
           </div>
         </div>
       ) : null}
-      {runtime && !runtime.installed && runtime.invalidExistingRuntime ? (
+      {autoStartServer && runtime && !runtime.installed && runtime.invalidExistingRuntime ? (
         <div className="banner">
           <div>
             <strong>OpenWF needs repair before it can run</strong>
@@ -784,6 +795,7 @@ export function PlayView({
       ) : null}
       {loaded &&
       games.length > 0 &&
+      autoStartServer &&
       runtime &&
       !runtime.installed &&
       !runtime.invalidExistingRuntime ? (
@@ -1016,6 +1028,8 @@ export function PlayView({
           <div className="game-list">
             {games.map((instance) => {
               const runningHere = session.running && session.session?.instanceId === instance.id;
+              const runningWithoutManagedServer =
+                runningHere && session.session?.serverManaged === false;
               const healthy = instance.integrityStatus === "ok";
               const updateTitle = catalogTitles.get(instance.catalogId);
               const duplicateVersion = (versionCounts.get(instance.version) ?? 1) > 1;
@@ -1035,7 +1049,7 @@ export function PlayView({
                 playTitle = "Close live Warframe before playing OpenWF";
               } else if (liveGuardPending) {
                 playTitle = "Checking for live Warframe…";
-              } else if (!runtimeReady) {
+              } else if (!launchRuntimeReady) {
                 playTitle = "Finish setting up OpenWF first";
               } else if (!healthy) {
                 playTitle = "Verify or reinstall this build first";
@@ -1047,7 +1061,7 @@ export function PlayView({
               const playDisabled =
                 working ||
                 !healthy ||
-                !runtimeReady ||
+                !launchRuntimeReady ||
                 session.running ||
                 liveGuardBlocked ||
                 liveGuardPending ||
@@ -1073,7 +1087,7 @@ export function PlayView({
               } else if (liveGuardPending) {
                 gameStateLabel = "Busy";
                 gameStateClass = "is-muted";
-              } else if (!runtimeReady) {
+              } else if (!launchRuntimeReady) {
                 gameStateLabel = "Setup required";
                 gameStateClass = "is-attention";
               } else if (session.running) {
@@ -1092,6 +1106,9 @@ export function PlayView({
                     </div>
                     <div className="game-meta">
                       <span className={`game-state ${gameStateClass}`}>{gameStateLabel}</span>
+                      {runningWithoutManagedServer ? (
+                        <span className="build-kind-label">External server</span>
+                      ) : null}
                       <span className="build-kind-label">{buildKindLabel(instance.catalogId)}</span>
                       {instance.optionalPatchLabel && instance.optionalPatchApplied ? (
                         <span className="optional-patch-status">English patch installed</span>
@@ -1111,14 +1128,16 @@ export function PlayView({
                   <div className="game-actions">
                     {runningHere ? (
                       <>
-                        <button
-                          type="button"
-                          className="button secondary"
-                          disabled={webUiBusy !== null}
-                          onClick={() => void openWebUi("server")}
-                        >
-                          {webUiBusy === "server" ? "Opening…" : "Server WebUI"}
-                        </button>
+                        {!runningWithoutManagedServer ? (
+                          <button
+                            type="button"
+                            className="button secondary"
+                            disabled={webUiBusy !== null}
+                            onClick={() => void openWebUi("server")}
+                          >
+                            {webUiBusy === "server" ? "Opening…" : "Server WebUI"}
+                          </button>
+                        ) : null}
                         {instance.bootstrapperDll !== null ? (
                           <button
                             type="button"

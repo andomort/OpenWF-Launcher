@@ -178,6 +178,7 @@ pub fn run() -> i32 {
             jobs::cancel_job,
             jobs::pause_job,
             preferences::get_preferences,
+            preferences::set_auto_start_server,
             preferences::set_keep_server_console,
             preferences::set_auto_update_preferences,
             preferences::set_launcher_update_preferences,

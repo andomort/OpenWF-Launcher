@@ -94,7 +94,8 @@ pub async fn apply_prelaunch_updates(
     preferences: &LauncherPreferences,
 ) -> UpdateRunReceipt {
     let started = Utc::now().to_rfc3339();
-    if !preferences.auto_update_server && !preferences.auto_update_bootstrapper {
+    let update_server = preferences.auto_update_server && preferences.auto_start_server;
+    if !update_server && !preferences.auto_update_bootstrapper {
         return UpdateRunReceipt {
             checked_at: started,
             bootstrapper: None,
@@ -103,7 +104,7 @@ pub async fn apply_prelaunch_updates(
         };
     }
     let server = async {
-        if preferences.auto_update_server {
+        if update_server {
             Some(update_space_ninja_server(root).await)
         } else {
             None

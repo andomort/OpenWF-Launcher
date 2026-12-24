@@ -38,6 +38,7 @@ import {
   restorePlayerData,
   restartAsAdministrator,
   sessionStatus,
+  setAutoStartServer,
   setAutoUpdatePreferences,
   setCachePreferences,
   setDisplayPreferences,
@@ -159,6 +160,7 @@ export function SettingsView({
   const [preferences, setPreferences] = useState<LauncherPreferences | null>(null);
   const [playerData, setPlayerData] = useState<ServerDataStatus | null>(null);
   const [dataStatus, setDataStatus] = useState<PlayerDataStatus | null>(null);
+  const [savingAutoStartServer, setSavingAutoStartServer] = useState(false);
   const [savingConsole, setSavingConsole] = useState(false);
   const [savingCachePreference, setSavingCachePreference] = useState(false);
   const [savingUpdatePrefs, setSavingUpdatePrefs] = useState(false);
@@ -444,6 +446,19 @@ export function SettingsView({
       setError(normalizeError(caught));
     } finally {
       setSavingConsole(false);
+    }
+  }
+
+  async function changeAutoStartServer(enabled: boolean) {
+    if (!preferences || savingAutoStartServer) return;
+    setSavingAutoStartServer(true);
+    setError(null);
+    try {
+      setPreferences(await setAutoStartServer(enabled));
+    } catch (caught) {
+      setError(normalizeError(caught));
+    } finally {
+      setSavingAutoStartServer(false);
     }
   }
 
@@ -1353,10 +1368,28 @@ export function SettingsView({
 
       {settingsSection === "general" ? (
         <>
-      <section className="settings-section" aria-labelledby="console-setting">
-        <h2 id="console-setting">
-          Console
+      <section className="settings-section" aria-labelledby="server-launch-setting">
+        <h2 id="server-launch-setting">
+          Local server
         </h2>
+        <label className="setting-row toggle-row">
+          <span>
+            <strong>
+              Auto-start local SpaceNinjaServer
+            </strong>
+            <span>
+              Start the bundled local SpaceNinjaServer automatically when launching a game. Turn off
+              if you run your own server or connect to a remote server in Client Config.json.
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={preferences?.autoStartServer ?? true}
+            disabled={!preferences || savingAutoStartServer}
+            onChange={(event) => void changeAutoStartServer(event.target.checked)}
+          />
+        </label>
         <label className="setting-row toggle-row">
           <span>
             <strong>
@@ -1368,10 +1401,17 @@ export function SettingsView({
             type="checkbox"
             role="switch"
             checked={preferences?.keepServerConsoleOpen ?? false}
-            disabled={!preferences || savingConsole || working}
+            disabled={
+              !preferences || savingConsole || working || preferences.autoStartServer === false
+            }
             onChange={(event) => void changeConsole(event.target.checked)}
           />
         </label>
+        {preferences?.autoStartServer === false ? (
+          <p className="muted">
+            Applies when local SpaceNinjaServer auto-start is enabled.
+          </p>
+        ) : null}
       </section>
 
       <section className="settings-section" aria-labelledby="units-setting">

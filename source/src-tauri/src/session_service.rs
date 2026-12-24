@@ -247,11 +247,13 @@ pub struct RemovalReceipt {
 pub struct SessionView {
     pub instance_id: String,
     pub game_pid: u32,
+    /// True when this session started the bundled local SpaceNinjaServer.
+    pub server_managed: bool,
     pub server_pid: Option<u32>,
     /// Active SpaceNinjaServer loopback HTTP port for this session.
-    pub http_port: u16,
-    pub http_endpoint: String,
-    pub https_endpoint: String,
+    pub http_port: Option<u16>,
+    pub http_endpoint: Option<String>,
+    pub https_endpoint: Option<String>,
     pub profile_directory: String,
     /// SpaceNinjaServer-owned persistent data; never inside a game instance.
     pub server_data_directory: String,
@@ -264,10 +266,11 @@ impl SessionView {
         Self {
             instance_id: instance_id.to_owned(),
             game_pid: launch.game_pid(),
+            server_managed: launch.server_managed(),
             server_pid: launch.server_pid(),
-            http_port: launch.http_port,
-            http_endpoint: launch.http_endpoint.clone(),
-            https_endpoint: launch.https_endpoint.clone(),
+            http_port: launch.http_port(),
+            http_endpoint: launch.http_endpoint().map(str::to_owned),
+            https_endpoint: launch.https_endpoint().map(str::to_owned),
             profile_directory: launch.profile_directory.to_string_lossy().into_owned(),
             server_data_directory: launch.server_data_directory.to_string_lossy().into_owned(),
             player_data_backup: None,
@@ -456,10 +459,22 @@ impl SessionManager {
     /// Ports owned by the current launcher session, if any. Read-only.
     pub(crate) async fn owned_ports(&self) -> Option<crate::server_ports::LauncherOwnedPorts> {
         match &*self.lock_state() {
-            SessionState::Active(_, launch) => Some(crate::server_ports::LauncherOwnedPorts {
-                http: launch.http_port,
-                https: launch.https_port,
-            }),
+            SessionState::Active(_, launch) if launch.server_managed() => {
+                Some(crate::server_ports::LauncherOwnedPorts {
+                    http: launch.http_port()?,
+                    https: launch.https_port()?,
+                })
+            }
+            SessionState::Idle | SessionState::Starting(_) | SessionState::Stopping(_) => None,
+            SessionState::Active(_, _) => None,
+        }
+    }
+
+    /// Whether the active session has a launcher-managed server, or `None`
+    /// when no session is active.
+    pub(crate) async fn active_server_managed(&self) -> Option<bool> {
+        match &*self.lock_state() {
+            SessionState::Active(_, launch) => Some(launch.server_managed()),
             SessionState::Idle | SessionState::Starting(_) | SessionState::Stopping(_) => None,
         }
     }
@@ -834,6 +849,7 @@ pub async fn verify_installed_files(
 fn launch_preflight(
     root: &Path,
     instance: &Path,
+    verify_local_runtime: bool,
 ) -> Result<InstalledManifest, SessionCommandError> {
     let integrity = crate::installed_manifest::verify_installed_for_launch(instance);
     if integrity.status != "ok" {
@@ -881,13 +897,15 @@ fn launch_preflight(
             false,
         )
     })?;
-    verify_runtime(root).map_err(|error| {
-        SessionCommandError::new(
-            "runtime_invalid",
-            format!("The bundled local runtime is missing or damaged: {error}"),
-            false,
-        )
-    })?;
+    if verify_local_runtime {
+        verify_runtime(root).map_err(|error| {
+            SessionCommandError::new(
+                "runtime_invalid",
+                format!("The bundled local runtime is missing or damaged: {error}"),
+                false,
+            )
+        })?;
+    }
     Ok(manifest)
 }
 
@@ -1019,13 +1037,6 @@ pub async fn launch_instance(
     }
     ensure_launch_not_blocked(jobs.has_active())?;
     let root = paths.root();
-    crate::server_data::recover_server_fallback_label(&root).map_err(|error| {
-        SessionCommandError::new(
-            "fallback_label_recovery_failed",
-            format!("The previous server fallback build label could not be restored: {error}"),
-            true,
-        )
-    })?;
     let layout = LauncherLayout::new(&root);
     let node = layout.node_exe();
     let server = layout.server_dir();
@@ -1097,17 +1108,31 @@ pub async fn launch_instance(
         port_conflict: None,
         missing_prerequisites: None,
     })?;
+    if preferences.auto_start_server {
+        crate::server_data::recover_server_fallback_label(&root).map_err(|error| {
+            SessionCommandError::new(
+                "fallback_label_recovery_failed",
+                format!("The previous server fallback build label could not be restored: {error}"),
+                true,
+            )
+        })?;
+    }
     // Component checks happen before launch preflight so a newer Bootstrapper
     // DLL/hotfix can be sealed into the instance manifest first. They only
     // add non-fatal warnings to logs; existing local files remain usable.
-    if preferences.auto_update_server || preferences.auto_update_bootstrapper {
+    if preferences.auto_update_bootstrapper
+        || (preferences.auto_start_server && preferences.auto_update_server)
+    {
         let _ =
             crate::update_service::apply_prelaunch_updates(&root, &instance, &preferences).await;
     }
     let preflight_root = root.clone();
     let preflight_instance = instance.clone();
+    let verify_local_runtime = preferences.auto_start_server;
     let manifest =
-        tokio::task::spawn_blocking(move || launch_preflight(&preflight_root, &preflight_instance))
+        tokio::task::spawn_blocking(move || {
+            launch_preflight(&preflight_root, &preflight_instance, verify_local_runtime)
+        })
             .await
             .map_err(|error| {
                 SessionCommandError::new(
@@ -1119,42 +1144,48 @@ pub async fn launch_instance(
     // This guard deliberately runs before authorize_manifest_launch, which may
     // copy a 300+ MB downgrade backup. Live Warframe must block that backup.
     ensure_no_external_live_warframe(&root)?;
-    if acknowledge_missing_chat_server != Some(true)
-        && let Some(warning) = crate::launch_service::chat_server_warning(&root, &manifest)
-    {
-        return Err(SessionCommandError::new(
-            "chat_server_required",
-            warning,
-            false,
-        ));
+    if preferences.auto_start_server {
+        if acknowledge_missing_chat_server != Some(true)
+            && let Some(warning) = crate::launch_service::chat_server_warning(&root, &manifest)
+        {
+            return Err(SessionCommandError::new(
+                "chat_server_required",
+                warning,
+                false,
+            ));
+        }
+        // Real bind checks catch IIS, VMware, and other host listeners before any
+        // backup or server start. The slot is held, so no launcher session owns
+        // these ports; a failure carries the verified replacement pair.
+        let port_root = root.clone();
+        tokio::task::spawn_blocking(move || ensure_launch_ports_available(&port_root))
+            .await
+            .map_err(|error| {
+                SessionCommandError::new(
+                    "server_port_check_failed",
+                    format!("The local port check stopped unexpectedly: {error}"),
+                    true,
+                )
+            })??;
     }
-    // Real bind checks catch IIS, VMware, and other host listeners before any
-    // backup or server start. The slot is held, so no launcher session owns
-    // these ports; a failure carries the verified replacement pair.
-    let port_root = root.clone();
-    tokio::task::spawn_blocking(move || ensure_launch_ports_available(&port_root))
+    let backup = if preferences.auto_start_server {
+        let auth_root = root.clone();
+        let auth_manifest = manifest.clone();
+        let auth_choice = player_data_choice.clone();
+        tokio::task::spawn_blocking(move || {
+            authorize_manifest_launch(&auth_root, &auth_manifest, auth_choice.as_deref())
+        })
         .await
         .map_err(|error| {
             SessionCommandError::new(
-                "server_port_check_failed",
-                format!("The local port check stopped unexpectedly: {error}"),
+                "player_data_worker_failed",
+                format!("The player-data safety check stopped unexpectedly: {error}"),
                 true,
             )
-        })??;
-    let auth_root = root.clone();
-    let auth_manifest = manifest.clone();
-    let auth_choice = player_data_choice.clone();
-    let backup = tokio::task::spawn_blocking(move || {
-        authorize_manifest_launch(&auth_root, &auth_manifest, auth_choice.as_deref())
-    })
-    .await
-    .map_err(|error| {
-        SessionCommandError::new(
-            "player_data_worker_failed",
-            format!("The player-data safety check stopped unexpectedly: {error}"),
-            true,
-        )
-    })??;
+        })??
+    } else {
+        None
+    };
     let launched = launch_local_with_options(
         &instance,
         &profile,
@@ -1163,32 +1194,37 @@ pub async fn launch_instance(
         &logs,
         std::time::Duration::from_secs(30),
         LaunchOptions {
-            show_server_console: preferences.keep_server_console_open,
+            show_server_console: preferences.auto_start_server
+                && preferences.keep_server_console_open,
             allow_missing_chat_server: acknowledge_missing_chat_server == Some(true),
+            start_local_server: preferences.auto_start_server,
         },
     )
     .await
     .map_err(launch_error_to_command)?;
     let mut view = SessionView::from_launch(&instance_id, &launched);
-    let record_root = root;
-    let record_manifest = manifest.clone();
-    let recorded =
-        tokio::task::spawn_blocking(move || record_manifest_launch(&record_root, &record_manifest))
-            .await
-            .map_err(|error| {
-                SessionCommandError::new(
-                    "player_data_worker_failed",
-                    format!("Recording the successful launch stopped unexpectedly: {error}"),
-                    true,
-                )
-            });
-    let recorded = match recorded {
-        Ok(result) => result.map_err(SessionCommandError::from),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = recorded {
-        launched.stop().await;
-        return Err(error);
+    if preferences.auto_start_server {
+        let record_root = root;
+        let record_manifest = manifest.clone();
+        let recorded = tokio::task::spawn_blocking(move || {
+            record_manifest_launch(&record_root, &record_manifest)
+        })
+        .await
+        .map_err(|error| {
+            SessionCommandError::new(
+                "player_data_worker_failed",
+                format!("Recording the successful launch stopped unexpectedly: {error}"),
+                true,
+            )
+        });
+        let recorded = match recorded {
+            Ok(result) => result.map_err(SessionCommandError::from),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = recorded {
+            launched.stop().await;
+            return Err(error);
+        }
     }
     view.player_data_backup = backup;
     let watched_pid = launched.game_pid();
@@ -1471,6 +1507,19 @@ pub(crate) fn webui_url(
     }
 }
 
+fn ensure_server_webui_available(
+    active_server_managed: Option<bool>,
+) -> Result<(), SessionCommandError> {
+    if active_server_managed == Some(false) {
+        return Err(SessionCommandError::new(
+            "server_webui_unavailable",
+            "This session is using an external server, so the local Server WebUI cannot be opened from OpenWF.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn open_loopback_url_in_browser(url: &str) -> Result<(), SessionCommandError> {
     use std::ffi::OsStr;
@@ -1539,6 +1588,7 @@ pub async fn open_local_webui(
     }
     let active_http_port = if target == "server" {
         sessions.reap_exited_game().await;
+        ensure_server_webui_available(sessions.active_server_managed().await)?;
         sessions.owned_ports().await.map(|ports| ports.http)
     } else {
         None
@@ -2245,13 +2295,14 @@ fn build_install_operation_id(instance_id: &str, timestamp_ms: i64) -> String {
 mod tests {
     use super::{
         AppPaths, InstallReceipt, SessionManager, SessionState, authorize_manifest_launch,
-        build_install_operation_id, ensure_launch_ports_available, launch_error_to_command,
-        load_install_plan, missing_prerequisites_error, prepare_install_request,
-        record_manifest_launch, remove_instance_permanently, resolve_cache_path,
-        resolve_instance_folder_for_open, validate_instance_id, webui_url,
+        build_install_operation_id, ensure_launch_ports_available, ensure_server_webui_available,
+        launch_error_to_command, launch_preflight, load_install_plan, missing_prerequisites_error,
+        prepare_install_request, record_manifest_launch, remove_instance_permanently,
+        resolve_cache_path, resolve_instance_folder_for_open, stop_active_session,
+        validate_instance_id, webui_url,
     };
     use crate::jobs::JobManager;
-    use crate::launch_service::test_managed_launch;
+    use crate::launch_service::{test_client_only_launch, test_managed_launch};
     use sha2::{Digest, Sha256};
     use std::process::Stdio;
     use std::sync::Arc;
@@ -2921,6 +2972,95 @@ mod tests {
             !process_listed(server_pid),
             "SpaceNinjaServer synthetic child {server_pid} must stop after game exit"
         );
+    }
+
+    #[test]
+    fn external_launch_preflight_skips_local_runtime_verification_but_still_verifies_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let instance = root.path().join("Games/external-build");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::fs::write(instance.join("Warframe.x64.exe"), b"placeholder").unwrap();
+        std::fs::write(instance.join("dwmapi.dll"), b"placeholder").unwrap();
+        crate::installed_manifest::write_staged_manifest(
+            &instance,
+            "patch:44.1.4.1",
+            "44.1.4.1",
+            "dwmapi.dll",
+            "external-preflight-test",
+            "",
+            None,
+        )
+        .unwrap();
+
+        let local = launch_preflight(root.path(), &instance, true)
+            .expect_err("local launch still requires the bundled runtime");
+        assert_eq!(local.code, "runtime_invalid");
+        let manifest = launch_preflight(root.path(), &instance, false)
+            .expect("external launch must not require the local SpaceNinjaServer runtime");
+        assert_eq!(manifest.catalog_id, "patch:44.1.4.1");
+
+        std::fs::write(instance.join("Warframe.x64.exe"), b"modified").unwrap();
+        let damaged = launch_preflight(root.path(), &instance, false)
+            .expect_err("external launch still verifies the installed game manifest");
+        assert_eq!(damaged.code, "installed_files_damaged");
+    }
+
+    #[tokio::test]
+    async fn client_only_session_tracks_and_stops_the_game_without_a_server_child() {
+        let game = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("long-lived synthetic game process");
+        let game_pid = game.id();
+        let launch = test_client_only_launch(game);
+        assert!(!launch.server_managed());
+        assert_eq!(launch.server_pid(), None);
+        assert_eq!(launch.http_port(), None);
+        assert_eq!(launch.https_port(), None);
+        assert_eq!(launch.http_endpoint(), None);
+        assert_eq!(launch.https_endpoint(), None);
+        let view = super::SessionView::from_launch("external-build", &launch);
+        assert!(!view.server_managed);
+        assert_eq!(view.server_pid, None);
+        assert_eq!(view.http_port, None);
+        assert_eq!(view.http_endpoint, None);
+        assert_eq!(view.https_endpoint, None);
+
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("external-build".to_owned(), launch);
+        assert!(manager.has_active_session().await);
+        assert_eq!(manager.active_server_managed().await, Some(false));
+        assert!(manager.owned_ports().await.is_none());
+        assert!(process_listed(game_pid));
+
+        let stopped = stop_active_session(&manager)
+            .await
+            .expect("client-only session stops cleanly");
+        assert!(!stopped.server_managed);
+        for _ in 0..30 {
+            if !process_listed(game_pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            !process_listed(game_pid),
+            "external game process {game_pid} must be stopped with the session"
+        );
+        assert!(!manager.is_occupied().await);
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[test]
+    fn server_webui_rejects_client_only_sessions_but_normal_local_sessions_remain_allowed() {
+        let error = ensure_server_webui_available(Some(false))
+            .expect_err("client-only session must not open the local Server WebUI");
+        assert_eq!(error.code, "server_webui_unavailable");
+        assert!(error.message.contains("external server"));
+        ensure_server_webui_available(Some(true)).expect("managed local server remains allowed");
+        ensure_server_webui_available(None).expect("no active session keeps configured fallback");
     }
 
     #[tokio::test]

@@ -185,11 +185,13 @@ export interface InstalledVerification {
 export interface SessionView {
   instanceId: string;
   gamePid: number;
+  /** False when the game is using an external server configured in Client Config.json. */
+  serverManaged?: boolean;
   serverPid: number | null;
   /** Active SpaceNinjaServer loopback HTTP port for this session. */
-  httpPort: number;
-  httpEndpoint: string;
-  httpsEndpoint: string;
+  httpPort: number | null;
+  httpEndpoint: string | null;
+  httpsEndpoint: string | null;
   profileDirectory: string;
   serverDataDirectory: string;
   playerDataBackup: PlayerDataBackupReceipt | null;
@@ -1107,6 +1109,8 @@ export type SpeedUnit = "MBps" | "Mbps";
 
 export interface LauncherPreferences {
   schemaVersion: number;
+  /** Start the bundled local SpaceNinjaServer when launching a game. Enabled by default. */
+  autoStartServer: boolean;
   /** Show SpaceNinjaServer in its own console window on the next launch. */
   keepServerConsoleOpen: boolean;
   /** Update SpaceNinjaServer on launch when upstream publishes a newer commit. */
@@ -1125,6 +1129,10 @@ export interface LauncherPreferences {
 
 export function getPreferences(): Promise<LauncherPreferences> {
   return invoke<LauncherPreferences>("get_preferences");
+}
+
+export function setAutoStartServer(enabled: boolean): Promise<LauncherPreferences> {
+  return invoke<LauncherPreferences>("set_auto_start_server", { enabled });
 }
 
 export function setKeepServerConsole(enabled: boolean): Promise<LauncherPreferences> {

@@ -41,6 +41,10 @@ pub enum SpeedUnit {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LauncherPreferences {
     pub schema_version: u32,
+    /// Start the bundled local SpaceNinjaServer when launching a game. Older
+    /// preference files without this field default to enabled.
+    #[serde(default = "default_true")]
+    pub auto_start_server: bool,
     /// When true, start SpaceNinjaServer in its own visible console instead of
     /// redirecting output to runtime log files. Applies to the next launch.
     #[serde(default)]
@@ -74,6 +78,7 @@ impl Default for LauncherPreferences {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            auto_start_server: true,
             keep_server_console_open: false,
             auto_update_server: true,
             auto_update_bootstrapper: true,
@@ -193,6 +198,25 @@ pub fn get_preferences(
 }
 
 #[tauri::command]
+pub fn set_auto_start_server(
+    enabled: bool,
+    paths: State<'_, Arc<AppPaths>>,
+) -> Result<LauncherPreferences, PreferencesError> {
+    set_auto_start_server_for_paths(paths.inner().as_ref(), enabled)
+}
+
+fn set_auto_start_server_for_paths(
+    paths: &AppPaths,
+    enabled: bool,
+) -> Result<LauncherPreferences, PreferencesError> {
+    ensure_preferences_configured(paths)?;
+    let root = paths.root();
+    update_preferences(&root, |preferences| {
+        preferences.auto_start_server = enabled;
+    })
+}
+
+#[tauri::command]
 pub fn set_keep_server_console(
     enabled: bool,
     paths: State<'_, Arc<AppPaths>>,
@@ -272,8 +296,9 @@ fn ensure_preferences_configured(paths: &AppPaths) -> Result<(), PreferencesErro
 mod tests {
     use super::{
         LauncherPreferences, SizeUnit, SpeedUnit, load_preferences, save_preferences,
-        update_preferences,
+        set_auto_start_server_for_paths, update_preferences,
     };
+    use crate::session_service::AppPaths;
     use tempfile::tempdir;
 
     #[test]
@@ -329,6 +354,55 @@ mod tests {
         assert!(loaded.check_launcher_updates_on_startup);
         assert_eq!(loaded.size_unit, SizeUnit::Decimal);
         assert_eq!(loaded.speed_unit, SpeedUnit::MegabytePerSecond);
+    }
+
+    #[test]
+    fn auto_start_server_defaults_true_for_new_and_older_preferences_and_round_trips_false() {
+        assert!(LauncherPreferences::default().auto_start_server);
+
+        let root = tempdir().expect("tempdir");
+        let directory = root.path().join("Launcher/state");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("preferences.json"),
+            r#"{"schemaVersion":1,"keepServerConsoleOpen":true,"autoUpdateServer":false}"#,
+        )
+        .unwrap();
+        let older =
+            load_preferences(root.path()).expect("older preferences without autoStartServer");
+        assert!(older.auto_start_server);
+        assert!(!older.auto_update_server);
+
+        let disabled = update_preferences(root.path(), |preferences| {
+            preferences.auto_start_server = false;
+        })
+        .expect("disable auto-start");
+        assert!(!disabled.auto_start_server);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("preferences.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["autoStartServer"], false);
+        assert!(
+            !load_preferences(root.path())
+                .expect("reload disabled")
+                .auto_start_server
+        );
+
+        let enabled = update_preferences(root.path(), |preferences| {
+            preferences.auto_start_server = true;
+        })
+        .expect("enable auto-start");
+        assert!(enabled.auto_start_server);
+    }
+
+    #[test]
+    fn set_auto_start_server_refuses_a_root_that_still_needs_setup() {
+        let root = tempdir().expect("tempdir");
+        let paths = AppPaths::new(root.path().to_path_buf(), true);
+        let error = set_auto_start_server_for_paths(&paths, false)
+            .expect_err("needs_setup must refuse preference writes");
+        assert_eq!(error.code, "launcher_not_configured");
+        assert!(!root.path().join("Launcher/state/preferences.json").exists());
     }
 
     #[test]

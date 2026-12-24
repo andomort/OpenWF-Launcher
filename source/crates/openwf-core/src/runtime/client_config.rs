@@ -63,6 +63,13 @@ pub struct ClientConfigMerge {
     pub changed: bool,
 }
 
+/// Non-loopback server target read from a client-only Client Config.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalServerTarget {
+    pub server_host: String,
+    pub http_port: u16,
+}
+
 /// Result of reconciling only launcher-managed `auto_start_scripts` entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoStartScriptsMerge {
@@ -261,6 +268,44 @@ pub fn read_client_quick_settings(
     .normalized()
 }
 
+/// Read the external server target for legacy command-line launch arguments.
+///
+/// Missing fields use the Bootstrapper defaults. Non-loopback hosts are
+/// allowed, but an empty host or one containing whitespace or control
+/// characters is rejected before it can reach a game command line.
+pub fn read_external_server_target(
+    existing: Option<&[u8]>,
+) -> Result<ExternalServerTarget, ClientConfigError> {
+    let object = parse_client_object(existing)?;
+    let server_host = read_optional_string(&object, "server_host", "127.0.0.1")?;
+    if server_host.is_empty()
+        || server_host
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(ClientConfigError::InvalidSetting(
+            "server_host must be a non-empty host name or IP address without whitespace or control characters."
+                .to_owned(),
+        ));
+    }
+    let http_port = match object.get("http_port") {
+        None => DEFAULT_HTTP_PORT,
+        Some(value) => value
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(|| {
+                ClientConfigError::InvalidSetting(
+                    "http_port must be a whole number from 1 to 65535.".to_owned(),
+                )
+            })?,
+    };
+    Ok(ExternalServerTarget {
+        server_host,
+        http_port,
+    })
+}
+
 /// Apply only launcher-owned routing fields for a launch.
 ///
 /// All other keys, including manual Bootstrapper preferences and any stored
@@ -303,6 +348,37 @@ pub fn merge_local_client_config(
             changed: false,
         });
     }
+    Ok(ClientConfigMerge {
+        bytes: serialize_client_object(&object)?,
+        changed: true,
+    })
+}
+
+/// Set only the launcher-owned profile directory for a client-only launch.
+///
+/// Every user-configured key is retained verbatim, including `server_host`,
+/// `http_port`, `https_port`, `autologin_password`, `auto_start_scripts`, and
+/// any manual fields. An existing file whose routing is already unchanged is
+/// returned byte-for-byte without reserialization.
+pub fn merge_external_client_config(
+    existing: Option<&[u8]>,
+    profile_directory: &Path,
+) -> Result<ClientConfigMerge, ClientConfigError> {
+    if !profile_directory.is_absolute() {
+        return Err(ClientConfigError::ProfileDirectoryNotAbsolute);
+    }
+    let profile_text = profile_directory
+        .to_str()
+        .ok_or(ClientConfigError::ProfileDirectoryNotAbsolute)?;
+    let desired = Value::String(profile_text.to_owned());
+    let mut object = parse_client_object(existing)?;
+    if object.get("forced_profile_dir") == Some(&desired) {
+        return Ok(ClientConfigMerge {
+            bytes: existing.unwrap_or_default().to_vec(),
+            changed: false,
+        });
+    }
+    object.insert("forced_profile_dir".to_owned(), desired);
     Ok(ClientConfigMerge {
         bytes: serialize_client_object(&object)?,
         changed: true,
@@ -569,6 +645,105 @@ fn validate_loopback_host(host: &str) -> Result<(), ClientConfigError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_merge_preserves_remote_server_ports_and_manual_keys() {
+        use super::merge_external_client_config;
+        use std::path::Path;
+
+        for host in ["192.0.2.10", "play.example.test"] {
+            let original = format!(
+                r#"{{"server_host":"{host}","http_port":18080,"https_port":18443,"autologin_password":"manual-whirlpool-hash","auto_start_scripts":["Manual.lua"],"manual_note":"keep me","nested":{{"keep":[1,true]}},"forced_profile_dir":"E:\\Old\\profile"}}"#
+            );
+            let profile = Path::new(r"E:\OpenWF\external-profile");
+            let merged = merge_external_client_config(Some(original.as_bytes()), profile).unwrap();
+            assert!(merged.changed);
+            let value: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
+            assert_eq!(value["server_host"], host);
+            assert_eq!(value["http_port"], 18080);
+            assert_eq!(value["https_port"], 18443);
+            assert_eq!(value["autologin_password"], "manual-whirlpool-hash");
+            assert_eq!(
+                value["auto_start_scripts"],
+                serde_json::json!(["Manual.lua"])
+            );
+            assert_eq!(value["manual_note"], "keep me");
+            assert_eq!(value["nested"], serde_json::json!({"keep": [1, true]}));
+            assert_eq!(
+                value["forced_profile_dir"],
+                profile.to_string_lossy().as_ref()
+            );
+
+            let unchanged = merge_external_client_config(Some(&merged.bytes), profile).unwrap();
+            assert!(!unchanged.changed);
+            assert_eq!(unchanged.bytes, merged.bytes);
+        }
+    }
+
+    #[test]
+    fn external_merge_validates_profile_and_keeps_unchanged_bytes() {
+        use super::merge_external_client_config;
+        use std::path::Path;
+
+        assert_eq!(
+            merge_external_client_config(None, Path::new("relative-profile")).unwrap_err(),
+            super::ClientConfigError::ProfileDirectoryNotAbsolute
+        );
+        let fresh = merge_external_client_config(None, Path::new(r"E:\OpenWF\profile")).unwrap();
+        assert!(fresh.changed);
+        let created: serde_json::Value = serde_json::from_slice(&fresh.bytes).unwrap();
+        assert_eq!(created.as_object().unwrap().len(), 1);
+        assert_eq!(created["forced_profile_dir"], r"E:\OpenWF\profile");
+
+        let unchanged = br#"{ "manual" : true, "server_host" : "remote.example" }"#;
+        let result =
+            merge_external_client_config(Some(unchanged), Path::new(r"E:\OpenWF\profile")).unwrap();
+        assert!(result.changed);
+        let reparsed =
+            merge_external_client_config(Some(&result.bytes), Path::new(r"E:\OpenWF\profile"))
+                .unwrap();
+        assert!(!reparsed.changed);
+        assert_eq!(reparsed.bytes, result.bytes);
+    }
+
+    #[test]
+    fn external_server_target_defaults_and_rejects_unsafe_host_and_port() {
+        use super::read_external_server_target;
+
+        let defaults = read_external_server_target(None).unwrap();
+        assert_eq!(defaults.server_host, "127.0.0.1");
+        assert_eq!(defaults.http_port, 80);
+        let remote = read_external_server_target(Some(
+            br#"{"server_host":"play.example.test","http_port":18080,"https_port":18443}"#,
+        ))
+        .unwrap();
+        assert_eq!(remote.server_host, "play.example.test");
+        assert_eq!(remote.http_port, 18080);
+        for host in [
+            "",
+            " ",
+            "bad host",
+            "bad\thost",
+            "bad\nhost",
+            "bad\u{7f}host",
+        ] {
+            let json = serde_json::json!({ "server_host": host }).to_string();
+            assert!(
+                read_external_server_target(Some(json.as_bytes())).is_err(),
+                "accepted unsafe host {host:?}"
+            );
+        }
+        for port in [0_u64, 65536, 18080] {
+            let json =
+                serde_json::json!({ "server_host": "remote", "http_port": port }).to_string();
+            let result = read_external_server_target(Some(json.as_bytes()));
+            if port == 18080 {
+                assert_eq!(result.unwrap().http_port, 18080);
+            } else {
+                assert!(result.is_err(), "accepted invalid port {port}");
+            }
+        }
+    }
+
     #[test]
     fn launch_merge_preserves_manual_keys_and_skips_rewrite_when_routing_is_unchanged() {
         use super::merge_local_client_config;

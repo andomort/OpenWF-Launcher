@@ -21,6 +21,7 @@ import {
   checkServerPorts,
   getClientSettings,
   getOptionalServicesStatus,
+  getPreferences,
   getServerSettings,
   getStrippedAssetsStatus,
   listInstalled,
@@ -224,6 +225,7 @@ export function ConfigView({
   const [services, setServices] = useState<OptionalServicesStatus | null>(null);
   const [stripped, setStripped] = useState<StrippedAssetsStatus | null>(null);
   const [ports, setPorts] = useState<ServerPortCheck | null>(null);
+  const [autoStartServer, setAutoStartServer] = useState(true);
   const [serverAction, setServerAction] = useState<"save" | "check" | "switch" | null>(null);
   const [clientSaved, setClientSaved] = useState<ClientQuickSettings | null>(null);
   const [clientForm, setClientForm] = useState<ClientForm | null>(null);
@@ -283,13 +285,15 @@ export function ConfigView({
     const request = ++loadRequestRef.current;
     setError(null);
     try {
-      const [server, serviceStatus, strippedStatus, portStatus, games] = await Promise.all([
-        getServerSettings(),
-        getOptionalServicesStatus(),
-        getStrippedAssetsStatus(),
-        checkServerPorts(),
-        listInstalled(),
-      ]);
+      const [server, serviceStatus, strippedStatus, portStatus, games, preferences] =
+        await Promise.all([
+          getServerSettings(),
+          getOptionalServicesStatus(),
+          getStrippedAssetsStatus(),
+          checkServerPorts(),
+          listInstalled(),
+          getPreferences(),
+        ]);
       if (request !== loadRequestRef.current) return;
       const keepServerDraft = isServerFormDirty(serverFormRef.current, serverSavedRef.current);
       const nextSessionActive = portStatus.sessionActive === true;
@@ -311,6 +315,7 @@ export function ConfigView({
       setStripped(strippedStatus);
       setPorts(portStatus);
       setInstalled(games);
+      setAutoStartServer(preferences.autoStartServer !== false);
       setSelectedId((current) =>
         games.some((game) => game.id === current) ? current : (games[0]?.id ?? ""),
       );
@@ -753,6 +758,12 @@ export function ConfigView({
               <h2 id="sns-settings">SpaceNinjaServer settings</h2>
               <span className="config-file-label">OpenWF-Core\ServerData\config.json</span>
             </div>
+            {!autoStartServer ? (
+              <p className="muted config-server-autostart-note">
+                Auto-start local SpaceNinjaServer is turned off in Settings. These settings apply
+                only when launching with the bundled local server.
+              </p>
+            ) : null}
             <p>Account options and local ports for SpaceNinjaServer.</p>
             <div className="config-file-tools">
               <button

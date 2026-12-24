@@ -8,7 +8,8 @@ mod client_config;
 
 pub use client_config::{
     AutoStartScriptsMerge, ClientConfigError, ClientConfigMerge, ClientQuickSettings,
-    DEFAULT_HTTP_PORT, LocalEndpoints, merge_auto_start_scripts, merge_client_quick_settings,
-    merge_local_client_config, read_auto_start_scripts, read_client_quick_settings,
+    DEFAULT_HTTP_PORT, ExternalServerTarget, LocalEndpoints, merge_auto_start_scripts,
+    merge_client_quick_settings, merge_external_client_config, merge_local_client_config,
+    read_auto_start_scripts, read_client_quick_settings, read_external_server_target,
     set_auto_start_script_entry,
 };
