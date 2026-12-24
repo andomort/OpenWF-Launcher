@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "strippedAssets": {
+    "version": "5a1053ce15123416aea7b5ed16b3790cec224a96",
+    "url": "https://codeload.github.com/de-eznuts/stripped-assets/zip/5a1053ce15123416aea7b5ed16b3790cec224a96",
+    "sizeBytes": 595395389,
+    "sha256": "93f64a9c61535dcaef2051b0c8975bf5935c5621fd4c6692498c43704ca592f2",
+    "archiveRoot": "stripped-assets-5a1053ce15123416aea7b5ed16b3790cec224a96",
+    "downloadFile": "services\\stripped-assets-5a1053ce15123416aea7b5ed16b3790cec224a96.zip",
+    "destination": "OpenWF-Core\\SpaceNinjaServer\\static\\data\\stripped-assets"
+  },
+  "chat": {
+    "label": "Chat server",
+    "version": "1.6.2",
+    "url": "https://github.com/spaceninjaserver/warframe-irc-server/releases/download/1.6.2/Windows.zip",
+    "sizeBytes": 543771,
+    "sha256": "bac38d17f1d0b0c784d96a738bb8a474b7e36e49ca28cfe74f46323e5b397543",
+    "delivery": "zip",
+    "downloadFile": "services\\warframe-irc-server-1.6.2-Windows.zip",
+    "destination": "OpenWF-Core\\Services\\warframe-irc-server",
+    "executable": "warframe-irc-server.exe",
+    "executableSha256": "7aba52f00285d4dd259d173b3aace64d14dba355f9a1a78f91b87ee911e951c6",
+    "configExecutable": "..\\Services\\warframe-irc-server\\warframe-irc-server.exe"
+  },
+  "hub": {
+    "label": "Hub server",
+    "version": "1.3.1",
+    "url": "https://github.com/spaceninjaserver/warframe-hub-server/releases/download/1.3.1/warframe-hub-server.exe",
+    "sizeBytes": 996352,
+    "sha256": "b4d7441399ed13c96e3f6ebd6e640617ce28f58140a8d94ccc73eca696264d08",
+    "delivery": "executable",
+    "downloadFile": "services\\warframe-hub-server-1.3.1.exe",
+    "destination": "OpenWF-Core\\Services\\warframe-hub-server",
+    "executable": "warframe-hub-server.exe",
+    "executableSha256": "b4d7441399ed13c96e3f6ebd6e640617ce28f58140a8d94ccc73eca696264d08",
+    "configExecutable": "..\\Services\\warframe-hub-server\\warframe-hub-server.exe"
+  }
+}

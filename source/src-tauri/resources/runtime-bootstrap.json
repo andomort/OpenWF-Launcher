@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "node": {
+    "version": "26.15.1",
+    "url": "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip",
+    "sizeBytes": 41382715,
+    "sha256": "d2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e",
+    "destination": "runtime-download\\node-v26.15.1-win-x64.zip",
+    "executableSha256": "b1ace379282a421fdd144e7b4b6870bec23daba268f8919e3405b307d7c5500e"
+  },
+  "spaceNinjaServer": {
+    "commit": "fd2097845520c2117b169fa3713a29e8cb63a3d3",
+    "url": "https://github.com/spaceninjaserver/SpaceNinjaServer/archive/fd2097845520c2117b169fa3713a29e8cb63a3d3.zip",
+    "sizeBytes": 3476805,
+    "sha256": "3c90008d69ec687ea18f59a6caa4dac588395ac708bfeab19f70b457403680f6",
+    "destination": "runtime-download\\SpaceNinjaServer-fd2097845520c2117b169fa3713a29e8cb63a3d3.zip"
+  },
+  "mongoDb": {
+    "version": "7.0.34",
+    "relativePath": "node_modules\\.cache\\mongod-x64-win32-7.0.34.exe",
+    "sizeBytes": 65191936,
+    "sha256": "59128aecb8f54f57055ce7e7c1f59f5a30f66ee5218aae5b75a0a3efc1e81d18"
+  },
+  "acquisitionWorker": {
+    "packageVersion": "0.1.0",
+    "mangoVersion": "0.1.14"
+  }
+}

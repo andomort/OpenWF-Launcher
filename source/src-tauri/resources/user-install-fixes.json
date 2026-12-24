@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "specialRuntimes": [
+    {
+      "stableId": "user:13.1.1",
+      "version": "13.1.1",
+      "label": "32-Bitstrapper 0.2.0",
+      "executableName": "Warframe.exe",
+      "bootstrapperDll": "version.dll",
+      "archive": {
+        "url": "https://github.com/Sainan/32-bitstrapper/releases/download/0.2.0/32-bitstrapper.7z",
+        "sizeBytes": 766456,
+        "sha256": "7ba183539cb8a909e37484ba636d07e9ab45f46fee3b1e1637931282a1ffd346",
+        "cacheFile": "fixes\\32-bitstrapper-0.2.0.7z",
+        "extractDirectory": "fixes\\32-bitstrapper-0.2.0"
+      },
+      "files": [
+        {
+          "name": "32-bitstrapper.asi",
+          "sizeBytes": 157184,
+          "sha256": "2a76a59993657a7dc5c89a59a5bce5afe588f94b6c56fab1910c543d2e1d14c6"
+        },
+        {
+          "name": "version.dll",
+          "sizeBytes": 2374656,
+          "sha256": "a5a966d91170a11e7b727036958551700c8b515eb231fc652e06816d6da59862"
+        }
+      ]
+    },
+    {
+      "stableId": "user:5.1.0",
+      "version": "5.1.0",
+      "label": "Warframe 5.1.0 Beta 2",
+      "executableName": "Warframe.exe",
+      "bootstrapperDll": null,
+      "launchArguments": [
+        "-webserver:http://127.0.0.1:{httpPort}/api/",
+        "-language:{language}",
+        "-fullscreen:{fullscreen}"
+      ],
+      "serverFallbackBuildLabel": "2012.12.31.16.20/",
+      "optionalEnglishPatch": {
+        "id": "5.1.0-english-patch",
+        "label": "5.1.0 English patch",
+        "url": "https://about.openwf.io/supplementals/5.1.0%20hacky%20english%20patch.7z",
+        "sizeBytes": 264705,
+        "sha256": "42b9e83f156dbcc2a326b8e003bfdf7d4aadd5e61abe29a4a18d72492c0f6dde",
+        "cacheFile": "fixes\\5.1.0-hacky-english-patch.7z",
+        "layout": {
+          "destination": "Cache.Windows",
+          "files": [
+            {
+              "path": "H.Misc_ru.cache",
+              "sizeBytes": 439243,
+              "sha256": "16b4e677a6bbc24c0954feee686cbfb40dd75b0b5956fc0b49db874daa138319",
+              "deploy": true
+            },
+            {
+              "path": "H.Misc_ru.toc",
+              "sizeBytes": 19496,
+              "sha256": "7240d46af97e833f0f8024b5c32699508e1d4233606d82184f288d9d36ec7e48",
+              "deploy": true
+            },
+            {
+              "path": "README.txt",
+              "sizeBytes": 180,
+              "sha256": "2a5dc697e32c87ec5746232a1b3a348269459be14e666fdb5a98941a9d6f3444",
+              "deploy": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "stableId": "user:5.2.0",
+      "version": "5.2.0",
+      "label": "Warframe 5.2.0 Beta 2",
+      "executableName": "Warframe.exe",
+      "bootstrapperDll": null,
+      "launchArguments": [
+        "-webserver:http://127.0.0.1:{httpPort}/api/",
+        "-language:{language}",
+        "-fullscreen:{fullscreen}"
+      ],
+      "serverFallbackBuildLabel": "2013.01.04.10.41/"
+    }
+  ],
+  "unsupported": [
+    {
+      "stableId": "cafe:19.0.3",
+      "reason": "Café 19.0.3 uses an experimental layout that has not been verified for safe import or launch."
+    }
+  ]
+}

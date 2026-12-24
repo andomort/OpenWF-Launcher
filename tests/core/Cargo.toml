@@ -1,0 +1,9 @@
+[package]
+name = "openwf-core-acceptance-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../../LICENSE"
+
+[dependencies]
+openwf-core = { path = "../../source/crates/openwf-core" }

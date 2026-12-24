@@ -1,0 +1,265 @@
+{
+  "schemaVersion": 1,
+  "fixes": [
+    {
+      "stableId": "steam:174676543101364914",
+      "version": "24.2.0",
+      "supplementalArchives": [
+        {
+          "id": "font-patch-24.2.0",
+          "label": "24.2.0 font patch",
+          "url": "https://about.openwf.io/supplementals/24.2.0%20hacky%20font%20patch.7z",
+          "sizeBytes": 11856,
+          "sha256": "898f6e0612da8db8704cec1999fb76f0d323af5d5a06410dcc6c5438b08b1167",
+          "cacheFile": "fixes\\24.2.0-hacky-font-patch.7z",
+          "destination": "."
+        }
+      ]
+    },
+    {
+      "stableId": "steam:585340885135755161",
+      "version": "11.5.4",
+      "supplementalArchives": [
+        {
+          "id": "crash-fix-11.5.4",
+          "label": "11.5.4 crash fix",
+          "url": "https://about.openwf.io/supplementals/11.5.4%20hacky%20crash%20fix.7z",
+          "sizeBytes": 43005242,
+          "sha256": "dbc49811f5b047ba9f7c277dd44181f00a338a7480aba10c217ef85567047dac",
+          "cacheFile": "fixes\\11.5.4-hacky-crash-fix.7z",
+          "destination": ".",
+          "replacesExecutableSha256": "89282e1c65c2fb412ee8cae6d01d869e135c5f62403101f33c54bd84d299b484"
+        }
+      ]
+    },
+    {
+      "stableId": "steam:2135033526713381905",
+      "version": "11.1.3",
+      "supplementalArchives": [
+        {
+          "id": "font-patch-11.1.3",
+          "label": "11.1.3 font patch",
+          "url": "https://about.openwf.io/supplementals/11.1.3%20hacky%20font%20patch.7z",
+          "sizeBytes": 21422260,
+          "sha256": "84f8d42ca6bb239dc1cab90c47d7966ad06e0138223024f5a4c20fa636f8cedf",
+          "cacheFile": "fixes\\11.1.3-hacky-font-patch.7z",
+          "destination": "."
+        }
+      ]
+    },
+    {
+      "stableId": "steam:1806108333186250272",
+      "version": "9.5.3",
+      "supplementalArchives": [
+        {
+          "id": "crash-fix-9.5.3",
+          "label": "9.5.3 crash fix",
+          "url": "https://about.openwf.io/supplementals/9.5.3%20hacky%20crash%20fix.7z",
+          "sizeBytes": 2349020,
+          "sha256": "c62474b0b03e1a407824112fb35f08963fbefba1459fc79281f24243144e524e",
+          "cacheFile": "fixes\\9.5.3-hacky-crash-fix.7z",
+          "destination": "."
+        }
+      ]
+    },
+    {
+      "stableId": "steam:7055925076570413672",
+      "version": "17.7.1",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:232461576962714068",
+      "version": "16.5.5",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      },
+      "requiresChatServer": true
+    },
+    {
+      "stableId": "steam:567734397704178704",
+      "version": "16.0.2",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:5952644847955190118",
+      "version": "15.14.1",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:7377933404197762308",
+      "version": "15.5.0",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:6368936033089773713",
+      "version": "15.0.8",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:1212629036031221707",
+      "version": "15.0.7",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:1048315274024428186",
+      "version": "15.0.6",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:6636116079410913663",
+      "version": "15.0.0",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:8779732662024957928",
+      "version": "14.5.0",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:7091405412400346572",
+      "version": "14.0.0",
+      "requiresToolsBundle": {
+        "id": "tools-2015.10.21.12.48",
+        "label": "2015.10.21.12.48 Tools bundle",
+        "megaUrl": "https://mega.nz/file/1gAFzTaI#rjrzbZce6zTSprDzc92glCHVlXC55RoFzAcsKeR8VFM",
+        "upstreamCliArchiveName": "Tools folder from 2015.10.21.12.48.7z",
+        "upstreamCliSha1": "0e7a13ce07cf83db22c68182d69d76ab050a8514",
+        "cacheDirectory": "fixes\\tools-2015.10.21.12.48",
+        "destination": "."
+      }
+    },
+    {
+      "stableId": "steam:9176710083987114410",
+      "version": "7.3.0",
+      "launchMode": {
+        "id": "webserver-launch",
+        "kind": "webserver",
+        "label": "Uses -webserver launch argument",
+        "bootstrapperDll": null,
+        "arguments": ["-webserver:http://127.0.0.1:{httpPort}/api/"]
+      }
+    },
+    {
+      "stableId": "steam:3767535784967645478",
+      "version": "7.10.0",
+      "launchMode": {
+        "id": "webserver-launch",
+        "kind": "webserver",
+        "label": "Uses -webserver launch argument",
+        "bootstrapperDll": null,
+        "arguments": ["-webserver:http://127.0.0.1:{httpPort}/api/"]
+      }
+    },
+    {
+      "stableId": "steam:588705282697359018",
+      "version": "7.10.0",
+      "launchMode": {
+        "id": "webserver-launch",
+        "kind": "webserver",
+        "label": "Uses -webserver launch argument",
+        "bootstrapperDll": null,
+        "arguments": ["-webserver:http://127.0.0.1:{httpPort}/api/"]
+      }
+    },
+    {
+      "stableId": "steam:4151868779723562813",
+      "version": "7.10.1",
+      "launchMode": {
+        "id": "webserver-launch",
+        "kind": "webserver",
+        "label": "Uses -webserver launch argument",
+        "bootstrapperDll": null,
+        "arguments": ["-webserver:http://127.0.0.1:{httpPort}/api/"]
+      }
+    },
+    {
+      "stableId": "steam:1214562332840994196",
+      "version": "7.10.2",
+      "launchMode": {
+        "id": "webserver-launch",
+        "kind": "webserver",
+        "label": "Uses -webserver launch argument",
+        "bootstrapperDll": null,
+        "arguments": ["-webserver:http://127.0.0.1:{httpPort}/api/"]
+      }
+    }
+  ]
+}

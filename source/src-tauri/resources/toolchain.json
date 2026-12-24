@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "sevenZipExecutable": "Launcher\\tools\\7z\\7z.exe",
+  "sevenZip": {
+    "archive": {
+      "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe",
+      "sizeBytes": 1659704,
+      "sha256": "9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec",
+      "destination": "Launcher\\tools\\7z\\7z2606-x64.exe"
+    },
+    "extractDirectory": "Launcher\\tools\\7z",
+    "executable": {
+      "fileName": "7z.exe",
+      "sha256": "dc0493429fe28136fcb177a0e77c9875cbb3b0bff5f2f8eeba4df302e98cef76"
+    },
+    "library": {
+      "fileName": "7z.dll",
+      "sha256": "500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e"
+    }
+  },
+  "sideloadify": {
+    "url": "https://github.com/Sainan/Sideloadify/releases/download/1.1.0/sideloadify-cli.exe",
+    "sizeBytes": 237056,
+    "sha256": "EE990FF8366E49DE5AF5A80DB845A9BFE9285092365E3A887FDFC76EB20C61AF",
+    "destination": "Launcher\\tools\\sideloadify\\sideloadify-cli.exe"
+  },
+  "bootstrapper": {
+    "url": "https://openwf.io/supplementals/client%20drop-in/0.14.2/dwmapi.dll",
+    "sizeBytes": 1318400,
+    "sha256": "ab36175f0328c023cf9e6ed6452260fa66c1acf7682c44ba67274ec3792cb11b",
+    "destination": "OpenWF-Core\\Bootstrapper\\dwmapi.dll"
+  },
+  "wimlib": {
+    "archive": {
+      "url": "https://wimlib.net/downloads/wimlib-1.14.5-windows-x86_64-bin.zip",
+      "sizeBytes": 778747,
+      "sha256": "2F446D6FA3866582175F1A22A7BE198EEEE0AEC7ABA5B4E04AD25C99EAE2D265",
+      "destination": "Launcher\\tools\\wimlib\\wimlib-1.14.5-windows-x86_64-bin.zip"
+    },
+    "extractDirectory": "Launcher\\tools\\wimlib\\unpacked",
+    "executable": {
+      "fileName": "wimlib-imagex.exe",
+      "sha256": "34C0C4165591AD1F592837ED99D08273C58D6ED3FE0ED6360CF34E7B0739B353"
+    },
+    "library": {
+      "fileName": "libwim-15.dll",
+      "sha256": "BA853EE1E3FC5F5798581F02E8E066BA07A0A2375F0BF444FE981431FD508495"
+    }
+  }
+}

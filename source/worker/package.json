@@ -1,0 +1,17 @@
+{
+  "name": "openwf-acquisition-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned official Mango CLI used by OpenWF-Launcher for Steam depot acquisition.",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "mango": "node ./src/run-mango.js",
+    "test": "node --test test/mango-command.test.js"
+  },
+  "dependencies": {
+    "steam-manifest-tools": "0.1.14"
+  }
+}

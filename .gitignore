@@ -1,0 +1,40 @@
+# Local working directories
+temp/
+trash/
+logs/
+reports/
+data/
+models/
+
+# Secrets and local environment
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+secrets.json
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Editors and tool caches
+.idea/
+.vscode/
+*.tmp
+*.bak
+~$*
+
+# Dependencies and build outputs
+node_modules/
+target/
+dist/
+build/
+source/src-tauri/gen/schemas
+
+# Local workflow files and internal documentation
+agents.md
+AGENTS.md
+scripts/cleanup.ps1
+docs/

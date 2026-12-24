@@ -1,0 +1,20 @@
+[package]
+name = "openwf-core"
+version = "0.1.0"
+edition = "2024"
+description = "Domain logic for OpenWF-Launcher: catalogs, recipes, installation planning, and recovery."
+publish = false
+license-file = "../../../LICENSE"
+
+[dependencies]
+base64 = "0.22.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+ed25519-dalek = "2.2.0"
+scraper = "0.29.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
