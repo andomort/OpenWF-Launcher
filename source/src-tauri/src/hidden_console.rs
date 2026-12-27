@@ -3,13 +3,78 @@
 //! SpaceNinjaServer needs a real console control event for a graceful
 //! shutdown, but it must never flash a console window during normal launches.
 //! This module creates a new console with `SW_HIDE` and explicit redirected
-//! stdio pipes, then also provides the bounded console attach/signal sequence
-//! used to request a graceful stop.
+//! stdio pipes, then also provides the bounded console attach/signal helper
+//! process used to request a graceful stop without attaching the GUI process
+//! to any console.
+
+use std::ffi::OsStr;
+
+const CTRL_C_HELPER_ARG: &str = "--internal-ctrl-c";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtrlCStatus {
     Sent,
+    /// Retained for the non-Windows stub and existing launch-service handling.
+    #[allow(dead_code)]
     SkippedLauncherHasConsole,
+}
+
+/// Parse the internal Ctrl+C helper command line.
+///
+/// Returns `None` for normal launcher invocations when the helper flag is not
+/// present. When the flag is present, returns `Some(Ok(pid))` for the exact
+/// valid `[exe, "--internal-ctrl-c", "<pid>"]` invocation and `Some(Err(()))`
+/// for missing, extra, or invalid arguments.
+fn parse_ctrl_c_helper_pid<I, S>(args: I) -> Option<Result<u32, ()>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut args = args.into_iter();
+    let _executable = args.next()?;
+    let flag = args.next()?;
+    if flag.as_ref() != OsStr::new(CTRL_C_HELPER_ARG) {
+        return None;
+    }
+    let Some(pid_arg) = args.next() else {
+        return Some(Err(()));
+    };
+    if args.next().is_some() {
+        return Some(Err(()));
+    }
+    let Some(text) = pid_arg.as_ref().to_str() else {
+        return Some(Err(()));
+    };
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Err(()));
+    }
+    match text.parse::<u32>() {
+        Ok(process_id) if process_id > 0 => Some(Ok(process_id)),
+        _ => Some(Err(())),
+    }
+}
+
+/// Handle the throwaway `--internal-ctrl-c <pid>` helper mode.
+///
+/// Returns `None` for normal launcher startup, `Some(2)` for a malformed
+/// helper invocation, and `Some(0)` or `Some(1)` from the helper process.
+pub fn run_ctrl_c_helper_if_requested() -> Option<i32> {
+    let process_id = match parse_ctrl_c_helper_pid(std::env::args_os()) {
+        None => return None,
+        Some(Ok(process_id)) => process_id,
+        Some(Err(())) => return Some(2),
+    };
+    Some(run_ctrl_c_helper(process_id))
+}
+
+#[cfg(windows)]
+fn run_ctrl_c_helper(process_id: u32) -> i32 {
+    windows::send_ctrl_c_helper(process_id)
+}
+
+#[cfg(not(windows))]
+fn run_ctrl_c_helper(_process_id: u32) -> i32 {
+    1
 }
 
 #[cfg(windows)]
@@ -20,10 +85,10 @@ mod windows {
     use std::mem::{size_of, size_of_val};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::ptr::{null, null_mut};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
@@ -34,8 +99,7 @@ mod windows {
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
-        AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
-        GetConsoleWindow, SetConsoleCtrlHandler,
+        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
@@ -49,18 +113,30 @@ mod windows {
 
     use super::CtrlCStatus;
 
-    static CONSOLE_ATTACH_LOCK: Mutex<()> = Mutex::new(());
-    static IGNORE_CONSOLE_CTRL_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-    /// Keep Ctrl+C and Ctrl+Break from terminating the GUI process for its
-    /// entire lifetime. The queued event may arrive after `FreeConsole`, so
-    /// this handler is deliberately never removed.
-    pub(super) unsafe extern "system" fn ignore_console_ctrl_events(ctrl_type: u32) -> i32 {
-        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
-            1
-        } else {
-            0
+    /// Run only inside the throwaway `--internal-ctrl-c` helper process.
+    /// Attaching to the target console here can never terminate the GUI
+    /// launcher because this process exits immediately after signalling.
+    pub(super) fn send_ctrl_c_helper(process_id: u32) -> i32 {
+        // SAFETY: best-effort detach; the helper process has no console state
+        // worth preserving and exits right after delivering the event.
+        unsafe {
+            FreeConsole();
         }
+        // SAFETY: passing NULL with add=TRUE makes this throwaway helper
+        // ignore the CTRL_C_EVENT it is about to generate.
+        if unsafe { SetConsoleCtrlHandler(None, 1) } == 0 {
+            return 1;
+        }
+        // SAFETY: attach to the target server's hidden console.
+        if unsafe { AttachConsole(process_id) } == 0 {
+            return 1;
+        }
+        // SAFETY: group 0 targets every process in the attached server
+        // console, including SpaceNinjaServer.
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } == 0 {
+            return 1;
+        }
+        0
     }
 
     #[derive(Debug)]
@@ -409,51 +485,45 @@ mod windows {
     }
 
     pub(crate) fn request_ctrl_c(process_id: u32) -> io::Result<CtrlCStatus> {
-        let _console_guard = CONSOLE_ATTACH_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Never attach to or detach from a console owned by the launcher
-        // process itself (cargo test, a terminal-launched dev build, etc).
-        // SAFETY: GetConsoleWindow takes no arguments and returns null when
-        // the calling process has no attached console.
-        if !unsafe { GetConsoleWindow().is_null() } {
-            return Ok(CtrlCStatus::SkippedLauncherHasConsole);
-        }
-        // Register the ignore handler exactly once for this GUI process. It is
-        // never uninstalled: Windows can deliver the queued CTRL_C_EVENT just
-        // after FreeConsole returns.
-        if !IGNORE_CONSOLE_CTRL_REGISTERED.load(Ordering::SeqCst) {
-            // SAFETY: the callback has the required console-handler signature
-            // and only ignores CTRL_C_EVENT and CTRL_BREAK_EVENT.
-            if unsafe { SetConsoleCtrlHandler(Some(ignore_console_ctrl_events), 1) } == 0 {
-                return Err(io::Error::last_os_error());
+        const HELPER_TIMEOUT: Duration = Duration::from_secs(2);
+        const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        let executable = std::env::current_exe()?;
+        let mut helper = Command::new(executable)
+            .arg(super::CTRL_C_HELPER_ARG)
+            .arg(process_id.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW)
+            .spawn()?;
+        let deadline = std::time::Instant::now() + HELPER_TIMEOUT;
+        loop {
+            match helper.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return Ok(CtrlCStatus::Sent);
+                    }
+                    return Err(io::Error::other(format!(
+                        "console Ctrl+C helper exited with {status}"
+                    )));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = helper.kill();
+                    let _ = helper.wait();
+                    return Err(error);
+                }
             }
-            IGNORE_CONSOLE_CTRL_REGISTERED.store(true, Ordering::SeqCst);
-        }
-        // SAFETY: this process has no console (checked above), and attaching
-        // only affects this launcher process while holding the global mutex.
-        let attached = unsafe { AttachConsole(process_id) };
-        let mut error = None;
-        if attached == 0 {
-            error = Some(io::Error::last_os_error());
-        } else {
-            // SAFETY: group 0 targets every process in the newly attached
-            // server console, which is the hidden console created for node.
-            if unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } == 0 {
-                error = Some(io::Error::last_os_error());
+            if std::time::Instant::now() >= deadline {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "console Ctrl+C helper did not finish within 2 seconds",
+                ));
             }
-            // GenerateConsoleCtrlEvent is asynchronous. Give Windows time to
-            // finish dispatching while our ignore handler is still active.
-            std::thread::sleep(Duration::from_millis(50));
-            // SAFETY: detach the server console. The ignore handler remains
-            // installed for this process's lifetime.
-            unsafe {
-                FreeConsole();
-            }
-        }
-        match error {
-            Some(error) => Err(error),
-            None => Ok(CtrlCStatus::Sent),
+            std::thread::sleep(HELPER_POLL_INTERVAL);
         }
     }
 }
@@ -466,10 +536,12 @@ pub(crate) fn request_ctrl_c(_process_id: u32) -> std::io::Result<CtrlCStatus> {
     Ok(CtrlCStatus::SkippedLauncherHasConsole)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use std::ffi::OsStr;
 
+    #[cfg(windows)]
     #[test]
     fn command_line_quoting_preserves_spaces_quotes_and_trailing_backslashes() {
         let mut buffer = Vec::new();
@@ -480,17 +552,30 @@ mod tests {
     }
 
     #[test]
-    fn ignore_console_ctrl_events_only_ignores_ctrl_c_and_ctrl_break() {
-        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
-
-        let handler = super::windows::ignore_console_ctrl_events;
-        for ctrl_type in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
-            assert_eq!(unsafe { handler(ctrl_type) }, 1, "event {ctrl_type}");
-        }
-        // CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6),
-        // and unknown event numbers must not be claimed as handled.
-        for ctrl_type in [2_u32, 3, 4, 5, 6, 99] {
-            assert_eq!(unsafe { handler(ctrl_type) }, 0, "event {ctrl_type}");
+    fn parse_ctrl_c_helper_pid_accepts_valid_invocation_only() {
+        assert_eq!(
+            super::parse_ctrl_c_helper_pid(["exe", "--internal-ctrl-c", "1234"]),
+            Some(Ok(1234))
+        );
+        assert_eq!(super::parse_ctrl_c_helper_pid(["exe"]), None);
+        assert_eq!(
+            super::parse_ctrl_c_helper_pid(["exe", "--other", "1234"]),
+            None
+        );
+        for args in [
+            vec!["exe", "--internal-ctrl-c", "0"],
+            vec!["exe", "--internal-ctrl-c", "abc"],
+            vec!["exe", "--internal-ctrl-c", "-1"],
+            vec!["exe", "--internal-ctrl-c", "+1234"],
+            vec!["exe", "--internal-ctrl-c", "4294967296"],
+            vec!["exe", "--internal-ctrl-c", "1234", "extra"],
+            vec!["exe", "--internal-ctrl-c"],
+        ] {
+            assert_eq!(
+                super::parse_ctrl_c_helper_pid(args),
+                Some(Err(())),
+                "invalid helper arguments must be rejected"
+            );
         }
     }
 }
