@@ -2878,6 +2878,226 @@ fn rollback_adopted_library_entry(
     }
 }
 
+struct AdoptionCommitFailure {
+    original: SessionCommandError,
+    rollback_errors: Vec<String>,
+}
+
+impl AdoptionCommitFailure {
+    fn new(original: SessionCommandError) -> Self {
+        Self {
+            original,
+            rollback_errors: Vec::new(),
+        }
+    }
+
+    fn boxed(original: SessionCommandError) -> Box<Self> {
+        Box::new(Self::new(original))
+    }
+}
+
+fn verify_adopted_build_file(
+    target: &Path,
+    record: &ManagedModFile,
+) -> Result<(), SessionCommandError> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(mod_error(
+                "mod_adopt_source_changed",
+                "The existing folder file changed while it was being adopted. Nothing was changed in the build.",
+                true,
+            ));
+        }
+        Err(error) => return Err(read_error("verify adopted mod", target, error)),
+    };
+    if crate::file_ops::is_forbidden_link_reparse(target, &metadata) {
+        return Err(reparse_error(target));
+    }
+    if !metadata.is_file() || metadata.len() != record.size_bytes {
+        return Err(mod_error(
+            "mod_adopt_source_changed",
+            "The existing folder file changed while it was being adopted. Nothing was changed in the build.",
+            true,
+        ));
+    }
+    let (size, digest) =
+        sha256_file(target).map_err(|error| read_error("verify adopted mod", target, error))?;
+    if size != record.size_bytes || digest != record.sha256 {
+        return Err(mod_error(
+            "mod_adopt_source_changed",
+            "The existing folder file no longer matches the library copy. Nothing was changed in the build.",
+            true,
+        ));
+    }
+    Ok(())
+}
+
+fn adopted_target_conflict(
+    existing: &ModEntry,
+    adopted_name: &str,
+    kind: ModKind,
+    file_name: &str,
+) -> SessionCommandError {
+    conflict_error(&[ModConflict {
+        code: "duplicate_target_filename",
+        message: format!(
+            "“{}” and “{}” both write {} into OpenWF\\{}. Disable one of them before applying this loadout.",
+            existing.name,
+            adopted_name,
+            file_name,
+            kind.folder_name()
+        ),
+        kind: Some(kind),
+        file_name: Some(file_name.to_owned()),
+        mod_ids: vec![existing.id.clone()],
+    }])
+}
+
+fn restore_adoption_file(
+    path: &Path,
+    original: Option<&[u8]>,
+    action: &str,
+) -> Result<(), SessionCommandError> {
+    match original {
+        Some(bytes) => {
+            write_atomic(path, bytes).map_err(|error| storage_error(action, path, error))
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(storage_error(action, path, error)),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_adoption_records_and_read_view(
+    root: &Path,
+    instance_id: &str,
+    openwf: &Path,
+    existing_state_raw: Option<&[u8]>,
+    existing_loadout_raw: Option<&[u8]>,
+    new_state: &ManagedModsFile,
+    new_loadout: &InstanceLoadoutFile,
+) -> Result<InstanceModsView, Box<AdoptionCommitFailure>> {
+    let state_path = openwf.join(MANAGED_MODS_FILE);
+    let new_loadout_path = loadout_path(root, instance_id);
+    let new_state_bytes = serialize_pretty(new_state, "the managed mod record")
+        .map_err(AdoptionCommitFailure::boxed)?;
+    let new_loadout_bytes = serialize_pretty(new_loadout, "the instance mod loadout")
+        .map_err(AdoptionCommitFailure::boxed)?;
+    let mods = mods_directory(root);
+    let loadouts = loadouts_directory(root);
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let dirs = ensure_tracked_directory(&mods, &mut created_dirs)
+        .and_then(|_| ensure_tracked_directory(&loadouts, &mut created_dirs));
+    if let Err(error) = dirs {
+        cleanup_created_directories(&created_dirs);
+        return Err(AdoptionCommitFailure::boxed(error));
+    }
+
+    if let Err(error) = write_atomic(&state_path, &new_state_bytes) {
+        cleanup_created_directories(&created_dirs);
+        return Err(AdoptionCommitFailure::boxed(storage_error(
+            "write the managed mod record",
+            &state_path,
+            error,
+        )));
+    }
+    if let Err(error) = write_atomic(&new_loadout_path, &new_loadout_bytes) {
+        let original = storage_error("write the instance mod loadout", &new_loadout_path, error);
+        let mut rollback_errors = Vec::new();
+        if let Err(rollback) = restore_adoption_file(
+            &state_path,
+            existing_state_raw,
+            "restore the managed mod record",
+        ) {
+            rollback_errors.push(format!("Managed mod record: {}", rollback.message));
+        }
+        cleanup_created_directories(&created_dirs);
+        return Err(Box::new(AdoptionCommitFailure {
+            original,
+            rollback_errors,
+        }));
+    }
+
+    match get_instance_mods_in_root(root, instance_id) {
+        Ok(view) => Ok(view),
+        Err(original) => {
+            let mut rollback_errors = Vec::new();
+            if let Err(rollback) = restore_adoption_file(
+                &new_loadout_path,
+                existing_loadout_raw,
+                "restore the instance mod loadout",
+            ) {
+                rollback_errors.push(format!("Instance loadout: {}", rollback.message));
+            }
+            if let Err(rollback) = restore_adoption_file(
+                &state_path,
+                existing_state_raw,
+                "restore the managed mod record",
+            ) {
+                rollback_errors.push(format!("Managed mod record: {}", rollback.message));
+            }
+            cleanup_created_directories(&created_dirs);
+            Err(Box::new(AdoptionCommitFailure {
+                original,
+                rollback_errors,
+            }))
+        }
+    }
+}
+
+fn adopt_rollback_failed_error(
+    original: &SessionCommandError,
+    rollback_errors: &[String],
+) -> SessionCommandError {
+    let mut error = mod_error(
+        "mod_adopt_rollback_failed",
+        "Adoption failed and automatic rollback did not finish. Check the Mod Library, the managed mod record, and the instance loadout for leftovers.",
+        false,
+    );
+    let rollback_detail = rollback_errors.join("\n");
+    let detail = match original
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.is_empty())
+    {
+        Some(existing_detail) => format!(
+            "Original error ({}): {}\nOriginal details:\n{}\nRollback errors:\n{}",
+            original.code, original.message, existing_detail, rollback_detail
+        ),
+        None => format!(
+            "Original error ({}): {}\nRollback errors:\n{}",
+            original.code, original.message, rollback_detail
+        ),
+    };
+    error.detail = Some(detail);
+    error
+}
+
+fn rollback_failed_adoption(
+    root: &Path,
+    entry: &ModEntry,
+    failure: AdoptionCommitFailure,
+) -> SessionCommandError {
+    let mut rollback_errors = failure.rollback_errors;
+    if let Err(rollback) = rollback_adopted_library_entry(root, entry) {
+        rollback_errors.push(format!("Mod Library: {}", rollback.message));
+    }
+    if !rollback_errors.is_empty() {
+        return adopt_rollback_failed_error(&failure.original, &rollback_errors);
+    }
+    let mut error = failure.original;
+    let rollback_note = "The new library entry and any partially written adoption records were rolled back automatically.";
+    error.detail = Some(match error.detail {
+        Some(detail) => format!("{detail}\n{rollback_note}"),
+        None => rollback_note.to_owned(),
+    });
+    error
+}
+
 fn adopt_instance_mod_in_root(
     root: &Path,
     instance_id: &str,
@@ -2901,6 +3121,14 @@ fn adopt_instance_mod_in_root(
             ),
             false,
         ));
+    }
+    let build = probe_build(&instance)?;
+    let build_advisories = build_advisories(&build);
+    if build_advisories
+        .iter()
+        .any(|advisory| advisory.severity == ModAdvisorySeverity::Block)
+    {
+        return Err(incompatible_advisories_error(&build_advisories));
     }
     let existing_state_raw = read_managed_state_raw(&instance)?;
     let existing_state = parse_managed_state(existing_state_raw.as_deref(), instance_id)?;
@@ -2969,6 +3197,16 @@ fn adopt_instance_mod_in_root(
     let mut library = read_library(root)?;
     let name = adopted_display_name(file_name);
     validate_mod_name(&name)?;
+    let adopted_key = target_key(kind, file_name);
+    if let Some(existing) = desired.enabled_mod_ids.iter().find_map(|id| {
+        library.mods.iter().find(|entry| {
+            entry.id == *id
+                && entry.kind == kind
+                && target_key(entry.kind, &entry.file_name) == adopted_key
+        })
+    }) {
+        return Err(adopted_target_conflict(existing, &name, kind, file_name));
+    }
     let entry = commit_new_library_mod(
         root,
         &mut library,
@@ -2980,7 +3218,6 @@ fn adopt_instance_mod_in_root(
         None,
         None,
     )?;
-    desired.enabled_mod_ids.push(entry.id.clone());
     let record = ManagedModFile {
         kind: entry.kind,
         file_name: entry.file_name.clone(),
@@ -2988,20 +3225,36 @@ fn adopt_instance_mod_in_root(
         sha256: entry.sha256.clone(),
         size_bytes: entry.size_bytes,
     };
-    match set_instance_loadout_in_root_with_fault(root, instance_id, &desired, Some(&record), None)
-    {
+    let committed: Result<InstanceModsView, Box<AdoptionCommitFailure>> = (|| {
+        verify_adopted_build_file(&target, &record).map_err(AdoptionCommitFailure::boxed)?;
+        let new_state = match existing_state {
+            Some(mut state) => {
+                state.files.push(record);
+                state
+            }
+            None => ManagedModsFile {
+                schema_version: MANAGED_MODS_SCHEMA_VERSION,
+                instance_id: instance_id.to_owned(),
+                files: vec![record],
+                auto_start_entries: Vec::new(),
+            },
+        };
+        validate_managed_state(&new_state, instance_id).map_err(AdoptionCommitFailure::boxed)?;
+        desired.enabled_mod_ids.push(entry.id.clone());
+        validate_loadout(&desired, instance_id).map_err(AdoptionCommitFailure::boxed)?;
+        write_adoption_records_and_read_view(
+            root,
+            instance_id,
+            &openwf,
+            existing_state_raw.as_deref(),
+            existing_loadout_raw.as_deref(),
+            &new_state,
+            &desired,
+        )
+    })();
+    match committed {
         Ok(view) => Ok(AdoptModReceipt { entry, view }),
-        Err(error) => match rollback_adopted_library_entry(root, &entry) {
-            Ok(()) => Err(error),
-            Err(rollback) => Err(mod_error(
-                "mod_adopt_rollback_failed",
-                format!(
-                    "{} The new library record was also rolled back, but cleanup reported: {}",
-                    error.message, rollback.message
-                ),
-                false,
-            )),
-        },
+        Err(failure) => Err(rollback_failed_adoption(root, &entry, *failure)),
     }
 }
 
@@ -3416,22 +3669,40 @@ pub async fn adopt_instance_mod(
     jobs: State<'_, Arc<JobManager>>,
     manager: State<'_, Arc<ModManager>>,
 ) -> Result<AdoptModReceipt, SessionCommandError> {
-    ensure_configured(paths.as_ref(), "adopting a mod")?;
-    let _guard = manager.operation.lock().await;
-    ensure_mod_mutation_allowed(&jobs)?;
-    let Ok(_maintenance) = MAINTENANCE_LOCK.try_lock() else {
-        return Err(mod_error(
-            "mod_operation_busy",
-            "Another update, repair, or maintenance operation is already running.",
-            true,
-        ));
-    };
-    let root = paths.root();
-    tokio::task::spawn_blocking(move || {
-        adopt_instance_mod_in_root(&root, &instance_id, &kind, &file_name)
-    })
-    .await
-    .map_err(|error| task_error("Managing the detected folder file", error))?
+    let log_instance_id = instance_id.clone();
+    let log_kind = kind.clone();
+    let log_file_name = file_name.clone();
+    let result: Result<AdoptModReceipt, SessionCommandError> = async {
+        ensure_configured(paths.as_ref(), "adopting a mod")?;
+        let _guard = manager.operation.lock().await;
+        ensure_mod_mutation_allowed(&jobs)?;
+        let Ok(_maintenance) = MAINTENANCE_LOCK.try_lock() else {
+            return Err(mod_error(
+                "mod_operation_busy",
+                "Another update, repair, or maintenance operation is already running.",
+                true,
+            ));
+        };
+        let root = paths.root();
+        tokio::task::spawn_blocking(move || {
+            adopt_instance_mod_in_root(&root, &instance_id, &kind, &file_name)
+        })
+        .await
+        .map_err(|error| task_error("Managing the detected folder file", error))?
+    }
+    .await;
+    if let Err(error) = &result {
+        crate::launcher_log::record_command_failure(
+            "adopt_instance_mod",
+            error,
+            &[
+                ("instance_id", log_instance_id.as_str()),
+                ("kind", log_kind.as_str()),
+                ("file_name", log_file_name.as_str()),
+            ],
+        );
+    }
+    result
 }
 
 fn single_line_summary(text: &str) -> String {
@@ -3692,6 +3963,15 @@ mod tests {
             scripts_enabled,
             auto_start_script_ids,
         }
+    }
+
+    fn save_loadout(root: &Path, instance_id: &str, loadout: &InstanceLoadoutFile) {
+        fs::create_dir_all(loadouts_directory(root)).unwrap();
+        write_atomic(
+            &loadout_path(root, instance_id),
+            &serialize_pretty(loadout, "test loadout").unwrap(),
+        )
+        .unwrap();
     }
 
     fn snapshot_tree(path: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -5291,6 +5571,334 @@ mod tests {
         assert!(!legacy.join("OpenWF").join(MANAGED_MODS_FILE).exists());
         assert!(!loadout_path(&root, "user-13.1.1").exists());
         assert!(!legacy.join("OpenWF/Client Config.json").exists());
+    }
+
+    #[test]
+    fn adoption_succeeds_despite_unrelated_existing_build_conflicts() {
+        for conflict_code in [
+            "unmanaged_file",
+            "duplicate_target_filename",
+            "managed_file_modified",
+            "missing_library_mod",
+        ] {
+            let (temp, root) = test_root();
+            let instance = make_instance(&root, "44.1.4.1", "44.1.4.1", Some("dwmapi.dll"));
+            let openwf = instance.join("OpenWF");
+            let patches = openwf.join("Metadata Patches");
+            fs::create_dir_all(&patches).unwrap();
+            let adopted_bytes = b"manual patch that should be adopted\n";
+            let adopted_path = patches.join("Adopt Me.txt");
+            fs::write(&adopted_path, adopted_bytes).unwrap();
+            let collision_path = patches.join("Manual Collision.txt");
+            let managed_path = patches.join("Managed Patch.txt");
+            let modified_managed_bytes = b"user edit after materialization\n";
+            let sources = temp.path().join("sources");
+
+            match conflict_code {
+                "unmanaged_file" => {
+                    fs::write(&collision_path, b"manually placed collision").unwrap();
+                    let existing = import_patch(
+                        &sources,
+                        &root,
+                        "Existing Collision",
+                        "Manual Collision.txt",
+                        b"library collision",
+                    );
+                    save_loadout(
+                        &root,
+                        "44.1.4.1",
+                        &desired_loadout("44.1.4.1", ids(&[&existing]), true, true, Vec::new()),
+                    );
+                }
+                "duplicate_target_filename" => {
+                    let first = import_patch(
+                        &sources,
+                        &root,
+                        "First Duplicate",
+                        "Duplicate.txt",
+                        b"first duplicate",
+                    );
+                    let second = import_patch(
+                        &sources,
+                        &root,
+                        "Second Duplicate",
+                        "Duplicate.txt",
+                        b"second duplicate",
+                    );
+                    save_loadout(
+                        &root,
+                        "44.1.4.1",
+                        &desired_loadout(
+                            "44.1.4.1",
+                            ids(&[&first, &second]),
+                            true,
+                            true,
+                            Vec::new(),
+                        ),
+                    );
+                }
+                "managed_file_modified" => {
+                    let existing = import_patch(
+                        &sources,
+                        &root,
+                        "Modified Managed",
+                        "Managed Patch.txt",
+                        b"library-managed patch",
+                    );
+                    set_instance_mods_in_root(&root, "44.1.4.1", &ids(&[&existing])).unwrap();
+                    fs::write(&managed_path, modified_managed_bytes).unwrap();
+                }
+                "missing_library_mod" => {
+                    save_loadout(
+                        &root,
+                        "44.1.4.1",
+                        &desired_loadout(
+                            "44.1.4.1",
+                            vec!["mod-missing-upgrade".to_owned()],
+                            true,
+                            true,
+                            Vec::new(),
+                        ),
+                    );
+                }
+                _ => unreachable!("unexpected conflict fixture"),
+            }
+
+            let before = get_instance_mods_in_root(&root, "44.1.4.1").unwrap();
+            assert!(
+                before
+                    .conflicts
+                    .iter()
+                    .any(|conflict| conflict.code == conflict_code),
+                "fixture should start with {conflict_code}: {:?}",
+                before.conflicts
+            );
+            assert!(
+                before
+                    .unmanaged_files
+                    .iter()
+                    .any(|file| file.file_name == "Adopt Me.txt")
+            );
+
+            let receipt =
+                adopt_instance_mod_in_root(&root, "44.1.4.1", "metadataPatch", "Adopt Me.txt")
+                    .unwrap_or_else(|error| {
+                        panic!("adoption should ignore unrelated {conflict_code}: {error:?}")
+                    });
+            assert_eq!(receipt.entry.name, "Adopt Me");
+            assert_eq!(receipt.entry.file_name, "Adopt Me.txt");
+            assert_eq!(receipt.entry.sha256, sha256_bytes(adopted_bytes));
+            assert!(
+                receipt
+                    .view
+                    .conflicts
+                    .iter()
+                    .any(|conflict| conflict.code == conflict_code),
+                "the unrelated {conflict_code} conflict should still be reported"
+            );
+            assert!(receipt.view.enabled_mod_ids.contains(&receipt.entry.id));
+            assert_eq!(fs::read(&adopted_path).unwrap(), adopted_bytes);
+            assert!(
+                !receipt
+                    .view
+                    .unmanaged_files
+                    .iter()
+                    .any(|file| file.file_name == "Adopt Me.txt")
+            );
+            match conflict_code {
+                "unmanaged_file" => {
+                    assert_eq!(
+                        fs::read(&collision_path).unwrap(),
+                        b"manually placed collision"
+                    );
+                }
+                "managed_file_modified" => {
+                    assert_eq!(fs::read(&managed_path).unwrap(), modified_managed_bytes);
+                }
+                _ => {}
+            }
+            let state: ManagedModsFile =
+                serde_json::from_slice(&fs::read(openwf.join(MANAGED_MODS_FILE)).unwrap()).unwrap();
+            assert_eq!(
+                state
+                    .files
+                    .iter()
+                    .filter(|record| record.mod_id == receipt.entry.id)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn adoption_rejects_enabled_library_mod_targeting_same_file_without_changes() {
+        let (temp, root) = test_root();
+        let instance = make_instance(&root, "44.1.4.1", "44.1.4.1", Some("dwmapi.dll"));
+        let openwf = instance.join("OpenWF");
+        let patches = openwf.join("Metadata Patches");
+        fs::create_dir_all(&patches).unwrap();
+        let manual_bytes = b"manually placed shared patch";
+        let manual_path = patches.join("Shared.txt");
+        fs::write(&manual_path, manual_bytes).unwrap();
+        let existing = import_patch(
+            &temp.path().join("sources"),
+            &root,
+            "Existing Shared",
+            "Shared.txt",
+            b"library version of the patch",
+        );
+        save_loadout(
+            &root,
+            "44.1.4.1",
+            &desired_loadout("44.1.4.1", ids(&[&existing]), true, true, Vec::new()),
+        );
+        let mods_before = snapshot_tree(&mods_directory(&root));
+        let openwf_before = snapshot_tree(&openwf);
+        let saved_loadout_before = fs::read(loadout_path(&root, "44.1.4.1")).unwrap();
+
+        let error = adopt_instance_mod_in_root(&root, "44.1.4.1", "metadataPatch", "Shared.txt")
+            .unwrap_err();
+        assert_eq!(error.code, "mod_conflicts");
+        assert!(error.message.contains("both write Shared.txt"));
+        assert_eq!(snapshot_tree(&mods_directory(&root)), mods_before);
+        assert_eq!(snapshot_tree(&openwf), openwf_before);
+        assert_eq!(
+            fs::read(loadout_path(&root, "44.1.4.1")).unwrap(),
+            saved_loadout_before
+        );
+        assert_eq!(fs::read(&manual_path).unwrap(), manual_bytes);
+        assert_eq!(list_library_in_root(&root).unwrap(), vec![existing]);
+    }
+
+    #[test]
+    fn adoption_preserves_existing_managed_state_when_loadout_file_is_missing() {
+        let (temp, root) = test_root();
+        let instance = make_instance(&root, "44.1.4.1", "44.1.4.1", Some("dwmapi.dll"));
+        let openwf = instance.join("OpenWF");
+        let patches = openwf.join("Metadata Patches");
+        fs::create_dir_all(&patches).unwrap();
+        let existing_bytes = b"existing launcher-managed patch\n";
+        let existing = import_patch(
+            &temp.path().join("sources"),
+            &root,
+            "Existing Managed",
+            "Existing Managed.txt",
+            existing_bytes,
+        );
+        set_instance_mods_in_root(&root, "44.1.4.1", &ids(&[&existing])).unwrap();
+        let existing_target = patches.join("Existing Managed.txt");
+        assert_eq!(fs::read(&existing_target).unwrap(), existing_bytes);
+        let old_state: ManagedModsFile =
+            serde_json::from_slice(&fs::read(openwf.join(MANAGED_MODS_FILE)).unwrap()).unwrap();
+        assert_eq!(old_state.files.len(), 1);
+        let old_record = old_state.files[0].clone();
+        fs::remove_file(loadout_path(&root, "44.1.4.1")).unwrap();
+        fs::remove_dir(loadouts_directory(&root)).unwrap();
+        assert!(!loadout_path(&root, "44.1.4.1").exists());
+
+        let adopted_bytes = b"new manual patch with missing loadout\n";
+        let adopted_path = patches.join("Adopt Me.txt");
+        fs::write(&adopted_path, adopted_bytes).unwrap();
+        let receipt =
+            adopt_instance_mod_in_root(&root, "44.1.4.1", "metadataPatch", "Adopt Me.txt").unwrap();
+
+        assert_eq!(fs::read(&existing_target).unwrap(), existing_bytes);
+        assert_eq!(fs::read(&adopted_path).unwrap(), adopted_bytes);
+        let new_state: ManagedModsFile =
+            serde_json::from_slice(&fs::read(openwf.join(MANAGED_MODS_FILE)).unwrap()).unwrap();
+        assert_eq!(new_state.files.len(), 2);
+        assert_eq!(new_state.files[0], old_record);
+        assert!(
+            new_state
+                .files
+                .iter()
+                .any(|record| record.mod_id == receipt.entry.id)
+        );
+        assert_eq!(new_state.auto_start_entries, old_state.auto_start_entries);
+        let new_loadout: InstanceLoadoutFile =
+            serde_json::from_slice(&fs::read(loadout_path(&root, "44.1.4.1")).unwrap()).unwrap();
+        assert_eq!(new_loadout.enabled_mod_ids, vec![receipt.entry.id.clone()]);
+        assert_eq!(receipt.view.conflicts, Vec::new());
+        assert_eq!(receipt.view.unmanaged_files, Vec::new());
+        assert_eq!(list_library_in_root(&root).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn metadata_patch_adoption_never_creates_or_modifies_client_config() {
+        let (_temp, root) = test_root();
+
+        let fresh = make_instance(&root, "44.1.4.1", "44.1.4.1", Some("dwmapi.dll"));
+        let fresh_patches = fresh.join("OpenWF").join("Metadata Patches");
+        fs::create_dir_all(&fresh_patches).unwrap();
+        let fresh_bytes = b"fresh build manual patch\n";
+        let fresh_path = fresh_patches.join("Fresh Patch.txt");
+        fs::write(&fresh_path, fresh_bytes).unwrap();
+        let fresh_config = fresh.join("OpenWF").join("Client Config.json");
+        assert!(!fresh_config.exists());
+        let fresh_receipt =
+            adopt_instance_mod_in_root(&root, "44.1.4.1", "metadataPatch", "Fresh Patch.txt")
+                .unwrap();
+        assert_eq!(fresh_receipt.entry.file_name, "Fresh Patch.txt");
+        assert_eq!(fs::read(&fresh_path).unwrap(), fresh_bytes);
+        assert!(!fresh_config.exists());
+
+        let configured = make_instance(&root, "41.0.7", "41.0.7", Some("wtsapi32.dll"));
+        let configured_patches = configured.join("OpenWF").join("Metadata Patches");
+        fs::create_dir_all(&configured_patches).unwrap();
+        let configured_path = configured_patches.join("Configured Patch.txt");
+        fs::write(&configured_path, b"configured build manual patch\n").unwrap();
+        let configured_config = configured.join("OpenWF").join("Client Config.json");
+        let original_config = br#"{"manual_key":"keep me","auto_start_scripts":["samples/Chat Commands.pluto","Manual.lua"]}"#;
+        fs::write(&configured_config, original_config).unwrap();
+        let configured_receipt =
+            adopt_instance_mod_in_root(&root, "41.0.7", "metadataPatch", "Configured Patch.txt")
+                .unwrap();
+        assert_eq!(configured_receipt.entry.file_name, "Configured Patch.txt");
+        assert_eq!(fs::read(&configured_config).unwrap(), original_config);
+    }
+
+    #[test]
+    fn adoption_refuses_paused_category_and_blocked_build_without_changes() {
+        let (_temp, root) = test_root();
+        let instance = make_instance(&root, "44.1.4.1", "44.1.4.1", Some("dwmapi.dll"));
+        let patches = instance.join("OpenWF").join("Metadata Patches");
+        fs::create_dir_all(&patches).unwrap();
+        fs::write(patches.join("Paused Adopt.txt"), b"paused category patch").unwrap();
+        save_loadout(
+            &root,
+            "44.1.4.1",
+            &desired_loadout("44.1.4.1", Vec::new(), false, true, Vec::new()),
+        );
+        let paused_before = snapshot_tree(&root);
+        let paused =
+            adopt_instance_mod_in_root(&root, "44.1.4.1", "metadataPatch", "Paused Adopt.txt")
+                .unwrap_err();
+        assert_eq!(paused.code, "mod_category_disabled");
+        assert_eq!(snapshot_tree(&root), paused_before);
+        assert!(!library_path(&root).exists());
+        assert!(!items_directory(&root).exists());
+
+        let (_legacy_temp, legacy_root) = test_root();
+        let legacy = make_instance(&legacy_root, "user-13.1.1", "13.1.1", Some("version.dll"));
+        let legacy_patches = legacy.join("OpenWF").join("Metadata Patches");
+        fs::create_dir_all(&legacy_patches).unwrap();
+        fs::write(
+            legacy_patches.join("Blocked Adopt.txt"),
+            b"blocked build patch",
+        )
+        .unwrap();
+        let blocked_before = snapshot_tree(&legacy_root);
+        let blocked = adopt_instance_mod_in_root(
+            &legacy_root,
+            "user-13.1.1",
+            "metadataPatch",
+            "Blocked Adopt.txt",
+        )
+        .unwrap_err();
+        assert_eq!(blocked.code, "mods_incompatible");
+        assert_eq!(snapshot_tree(&legacy_root), blocked_before);
+        assert!(!mods_directory(&legacy_root).exists());
+        assert!(!loadouts_directory(&legacy_root).exists());
     }
 
     #[test]

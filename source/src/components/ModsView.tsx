@@ -31,6 +31,8 @@ interface ActionMessage {
   error: CommandError;
 }
 
+const MAX_MANAGED_MOD_BYTES = 16 * 1024 * 1024;
+
 interface ImportSelection {
   kind: ModKind;
   sourcePath: string;
@@ -92,6 +94,9 @@ function modActionTitle(error: CommandError): string {
   if (error.code === "mod_already_managed") return "That file is already launcher-managed";
   if (error.code === "mod_loadout_invalid") return "The saved loadout needs attention";
   if (error.code === "mod_operation_jobs_active") return "A launcher job is currently running";
+  if (error.code === "mod_operation_busy") return "Another update or repair is already running";
+  if (error.code === "runtime_not_ready") return "Finish setting up OpenWF first";
+  if (error.code === "mod_file_too_large") return "That file is too large to manage";
   if (error.code === "mod_in_use") return "Disable this mod on its builds first";
   if (error.code === "mod_reparse_point" || error.code === "mod_path_unsafe") {
     return "An unsafe linked path was refused";
@@ -430,12 +435,18 @@ export function ModsView({
   const [trashTarget, setTrashTarget] = useState<ModEntry | null>(null);
   const [actionError, setActionError] = useState<ActionMessage | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const actionErrorRef = useRef<HTMLDivElement>(null);
 
   const clearMessages = useCallback(() => {
     setActionError(null);
     setNotice(null);
   }, []);
   const selectedBuildInstalled = installed?.some((build) => build.id === selectedId) ?? false;
+
+  useEffect(() => {
+    if (!actionError) return;
+    actionErrorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [actionError]);
 
   useLayoutEffect(() => {
     if (!active) return;
@@ -472,7 +483,7 @@ export function ModsView({
       return;
     }
     let current = true;
-    setLoadout(null);
+    setLoadout((previous) => (previous?.instanceId === selectedId ? previous : null));
     setLoadoutError(null);
     setLoadoutLoading(true);
     getInstanceMods(selectedId)
@@ -682,6 +693,16 @@ export function ModsView({
     } finally {
       setApplying(false);
     }
+  }
+
+  function removeMissingReferences(modIds: string[]) {
+    const current = visibleLoadout;
+    if (!current) return;
+    const missing = new Set(modIds);
+    void applyLoadout({
+      enabledModIds: current.enabledModIds.filter((id) => !missing.has(id)),
+      autoStartScriptIds: current.autoStartScriptIds.filter((id) => !missing.has(id)),
+    });
   }
 
   function moveVisibleEnabledMod(modId: string, offset: -1 | 1) {
@@ -947,7 +968,12 @@ export function ModsView({
   return (
     <div className="view-stack mods-stack">
       {actionError ? (
-        <div className="banner is-error" role="alert">
+        <div
+          ref={actionErrorRef}
+          className="banner is-error"
+          role="alert"
+          tabIndex={-1}
+        >
           <div>
             <strong>{actionError.title}</strong>
             <p>{actionError.error.message}</p>
@@ -1150,6 +1176,16 @@ export function ModsView({
                     <strong>{conflictTitle(conflict.code)}</strong>
                     <p>{conflict.message}</p>
                   </div>
+                  {conflict.code === "missing_library_mod" && conflict.modIds.length > 0 ? (
+                    <button
+                      type="button"
+                      className="button secondary compact"
+                      disabled={busy}
+                      onClick={() => removeMissingReferences(conflict.modIds)}
+                    >
+                      Remove missing reference
+                    </button>
+                  ) : null}
                 </div>
               ))}
             </>
@@ -1180,12 +1216,16 @@ export function ModsView({
                     file.kind === "metadataPatch" ? metadataChecked : scriptsChecked;
                   const categoryName =
                     file.kind === "metadataPatch" ? "Metadata patches" : "Scripts";
-                  const lockReason = !categoryOn
-                    ? `Turn ${categoryName} on before managing this file.`
-                    : blocked
-                      ? "This build cannot load mods because it has no modern 64-bit Bootstrapper."
-                      : undefined;
-                  const manageDisabled = busy || lockReason !== undefined;
+                  const disabledReason = busy
+                    ? "Wait for the current mod action to finish."
+                    : !categoryOn
+                      ? `Turn ${categoryName} on before managing this file.`
+                      : blocked
+                        ? "This build cannot load mods because it has no modern 64-bit Bootstrapper."
+                        : file.sizeBytes > MAX_MANAGED_MOD_BYTES
+                          ? "Files over 16 MiB cannot be managed by the launcher."
+                          : undefined;
+                  const manageDisabled = disabledReason !== undefined;
                   return (
                     <div className="mods-unmanaged-row" role="listitem" key={key}>
                       <div className="mods-unmanaged-file">
@@ -1201,13 +1241,13 @@ export function ModsView({
                       </div>
                       <span
                         className={manageDisabled ? "disabled-action-wrap" : undefined}
-                        title={lockReason}
+                        title={disabledReason}
                       >
                         <button
                           type="button"
                           className="button primary compact mods-manage-button"
                           disabled={manageDisabled}
-                          title={lockReason}
+                          title={disabledReason}
                           onClick={() => void manageDetectedFile(file)}
                         >
                           {adoptingFile === key ? "Managing…" : "Manage"}
