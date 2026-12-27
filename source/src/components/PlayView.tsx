@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  type CatalogEntry,
   type CommandError,
+  type ExistingDatabaseCandidate,
   type ExistingGameCandidate,
   type InstallCandidate,
   type InstalledInstance,
@@ -25,6 +27,8 @@ import {
   getPlayerDataCompatibility,
   getPreferences,
   getRuntimeSetupStatus,
+  importPlayerDataDatabase,
+  inspectExistingDatabaseFolder,
   inspectExistingGameFolder,
   installOptionalBuildPatch,
   installWindowsPrerequisites,
@@ -132,6 +136,102 @@ function buildKindLabel(catalogId: string): string {
   return "Archived build";
 }
 
+function catalogKindOrder(kind: CatalogEntry["kind"]): number {
+  switch (kind) {
+    case "updatePatch":
+      return 0;
+    case "steamRelease":
+      return 1;
+    case "userInstallation":
+      return 2;
+    case "cafeRelease":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function normalizedComparableVersion(text: string): string | null {
+  const trimmed = text.trim();
+  if (!/^\d+(?:\.\d+)*$/.test(trimmed)) return null;
+  const parts = trimmed.split(".").map((part) => Number(part));
+  if (parts.some((part) => !Number.isSafeInteger(part))) return null;
+  while (parts.length > 1 && parts[parts.length - 1] === 0) parts.pop();
+  return parts.join(".");
+}
+
+function catalogVersionsMatch(left: string, right: string): boolean {
+  const leftTrimmed = left.trim();
+  const rightTrimmed = right.trim();
+  if (leftTrimmed === "" || rightTrimmed === "") return false;
+  if (leftTrimmed.toLowerCase() === rightTrimmed.toLowerCase()) return true;
+  const normalizedLeft = normalizedComparableVersion(leftTrimmed);
+  return (
+    normalizedLeft !== null &&
+    normalizedLeft === normalizedComparableVersion(rightTrimmed)
+  );
+}
+
+function findVersionTextCatalogEntry(
+  version: string,
+  entries: readonly CatalogEntry[],
+): CatalogEntry | null {
+  const target = version.trim();
+  if (!target) return null;
+  const matches = entries.filter((entry) => catalogVersionsMatch(target, entry.versionText));
+  matches.sort((left, right) => {
+    const leftExact = left.versionRelation === "exact" ? 0 : 1;
+    const rightExact = right.versionRelation === "exact" ? 0 : 1;
+    return (
+      leftExact - rightExact ||
+      catalogKindOrder(left.kind) - catalogKindOrder(right.kind) ||
+      (left.stableId < right.stableId ? -1 : left.stableId > right.stableId ? 1 : 0)
+    );
+  });
+  return matches[0] ?? null;
+}
+
+interface ExistingCatalogMatch {
+  stableId: string;
+  title: string;
+  versionText: string;
+}
+
+function matchExistingDialogCatalog(
+  candidate: ExistingGameCandidate,
+  versionLabel: string,
+  catalogEntries: readonly CatalogEntry[],
+  catalogTitles: ReadonlyMap<string, string>,
+): ExistingCatalogMatch | null {
+  const trimmed = versionLabel.trim();
+  if (!trimmed) return null;
+  if (
+    candidate.matchedCatalogId &&
+    catalogVersionsMatch(trimmed, candidate.detectedVersion)
+  ) {
+    const entry = catalogEntries.find((item) => item.stableId === candidate.matchedCatalogId);
+    return {
+      stableId: candidate.matchedCatalogId,
+      title:
+        entry?.title ??
+        catalogTitles.get(candidate.matchedCatalogId) ??
+        candidate.detectedVersion,
+      versionText: entry?.versionText ?? candidate.detectedVersion,
+    };
+  }
+  const entry = findVersionTextCatalogEntry(trimmed, catalogEntries);
+  return entry
+    ? { stableId: entry.stableId, title: entry.title, versionText: entry.versionText }
+    : null;
+}
+
+function formatDatabaseTime(value: number): string {
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(value);
+}
+
 export function PlayView({
   active,
   refreshKey,
@@ -142,6 +242,7 @@ export function PlayView({
   onOpenVersions,
   onDataChanged,
   catalogTitles,
+  catalogEntries,
   incomingJob = null,
   incomingAutoInstall = false,
 }: {
@@ -154,6 +255,7 @@ export function PlayView({
   onOpenVersions: () => void;
   onDataChanged: () => void;
   catalogTitles: ReadonlyMap<string, string>;
+  catalogEntries: readonly CatalogEntry[];
   incomingJob?: JobView | null;
   incomingAutoInstall?: boolean;
 }) {
@@ -198,8 +300,15 @@ export function PlayView({
     candidates: ExistingGameCandidate[];
     selectedIndex: number;
     versionLabel: string;
+    importDatabase: boolean;
+    databaseCandidates: ExistingDatabaseCandidate[];
+    databaseSelectedIndex: number;
   } | null>(null);
   const [existingGameError, setExistingGameError] = useState<CommandError | null>(null);
+  const [existingDatabaseError, setExistingDatabaseError] = useState<CommandError | null>(
+    null,
+  );
+  const [existingDatabasePicking, setExistingDatabasePicking] = useState(false);
   const [existingGameSubmitting, setExistingGameSubmitting] = useState(false);
   const [verification, setVerification] = useState<{
     version: string;
@@ -638,6 +747,7 @@ export function PlayView({
 
   function beginExistingImport() {
     setExistingGameError(null);
+    setExistingDatabaseError(null);
     setVerification(null);
     setRepairResult(null);
     return runAction("import-existing-game", async () => {
@@ -651,14 +761,43 @@ export function PlayView({
         candidates,
         selectedIndex: 0,
         versionLabel: first.detectedVersion,
+        importDatabase: false,
+        databaseCandidates: [],
+        databaseSelectedIndex: 0,
       });
     });
+  }
+
+  async function chooseExistingDatabaseFolder() {
+    if (!existingGameDialog || existingGameSubmitting || existingDatabasePicking) return;
+    setExistingDatabaseError(null);
+    setExistingDatabasePicking(true);
+    try {
+      const folderPath = await pickUserInstallFolder();
+      if (!folderPath) return;
+      const databaseCandidates = await inspectExistingDatabaseFolder(folderPath);
+      if (databaseCandidates.length === 0) return;
+      setExistingGameDialog((current) =>
+        current
+          ? {
+              ...current,
+              importDatabase: true,
+              databaseCandidates,
+              databaseSelectedIndex: 0,
+            }
+          : current,
+      );
+    } catch (caught) {
+      setExistingDatabaseError(normalizeError(caught));
+    } finally {
+      setExistingDatabasePicking(false);
+    }
   }
 
   async function submitExistingImport() {
     const dialog = existingGameDialog;
     const candidate = dialog?.candidates[dialog.selectedIndex] ?? dialog?.candidates[0];
-    if (!dialog || !candidate || existingGameSubmitting) return;
+    if (!dialog || !candidate || existingGameSubmitting || existingDatabasePicking) return;
     const versionLabel = dialog.versionLabel.trim();
     if (!versionLabel) {
       setExistingGameError({
@@ -669,13 +808,49 @@ export function PlayView({
       });
       return;
     }
-    const catalogId =
-      candidate.matchedCatalogId && versionLabel === candidate.detectedVersion
-        ? candidate.matchedCatalogId
-        : null;
+    const selectedDatabase =
+      dialog.databaseCandidates[dialog.databaseSelectedIndex] ??
+      dialog.databaseCandidates[0] ??
+      null;
+    if (dialog.importDatabase && !selectedDatabase) {
+      setExistingDatabaseError({
+        code: "player_data_database_not_found",
+        message: "Choose a SpaceNinjaServer database folder before importing.",
+        detail: null,
+        retryable: false,
+      });
+      return;
+    }
+    const catalogMatch = matchExistingDialogCatalog(
+      candidate,
+      versionLabel,
+      catalogEntries,
+      catalogTitles,
+    );
+    const catalogId = catalogMatch?.stableId ?? null;
     setExistingGameSubmitting(true);
     setExistingGameError(null);
+    setExistingDatabaseError(null);
+    let importingDatabase = false;
+    let databaseImported = false;
     try {
+      if (dialog.importDatabase && selectedDatabase) {
+        importingDatabase = true;
+        await importPlayerDataDatabase(selectedDatabase.sourceDir);
+        importingDatabase = false;
+        databaseImported = true;
+        onDataChanged();
+        setExistingGameDialog((current) =>
+          current
+            ? {
+                ...current,
+                importDatabase: false,
+                databaseCandidates: [],
+                databaseSelectedIndex: 0,
+              }
+            : current,
+        );
+      }
       const nextJob = await startExistingGameImport(
         candidate.sourceDir,
         versionLabel,
@@ -684,10 +859,22 @@ export function PlayView({
       setExistingGameDialog(null);
       setJob(nextJob);
       setNotice(
-        `Importing ${versionLabel} from the existing folder. The original folder will not be changed.`,
+        databaseImported
+          ? `Imported player data from SpaceNinjaServer, then started importing ${versionLabel} from the existing folder. The original folders will not be changed.`
+          : `Importing ${versionLabel} from the existing folder. The original folder will not be changed.`,
       );
     } catch (caught) {
-      setExistingGameError(normalizeError(caught));
+      const error = normalizeError(caught);
+      if (importingDatabase) {
+        setExistingDatabaseError(error);
+      } else if (databaseImported) {
+        setExistingGameError({
+          ...error,
+          message: `The SpaceNinjaServer database was imported, but the game folder import could not be started. ${error.message}`,
+        });
+      } else {
+        setExistingGameError(error);
+      }
     } finally {
       setExistingGameSubmitting(false);
     }
@@ -834,11 +1021,20 @@ export function PlayView({
       existingGameDialog.candidates[0])
     : null;
   const existingVersionLabel = existingGameDialog?.versionLabel.trim() ?? "";
-  const existingCatalogId =
-    selectedExistingCandidate?.matchedCatalogId &&
-    existingVersionLabel === selectedExistingCandidate.detectedVersion
-      ? selectedExistingCandidate.matchedCatalogId
+  const existingCatalogMatch =
+    existingGameDialog && selectedExistingCandidate
+      ? matchExistingDialogCatalog(
+          selectedExistingCandidate,
+          existingGameDialog.versionLabel,
+          catalogEntries,
+          catalogTitles,
+        )
       : null;
+  const selectedExistingDatabase = existingGameDialog
+    ? (existingGameDialog.databaseCandidates[existingGameDialog.databaseSelectedIndex] ??
+      existingGameDialog.databaseCandidates[0] ??
+      null)
+    : null;
 
   return (
     <div className="view-stack">
@@ -1501,14 +1697,16 @@ export function PlayView({
       ) : null}
       {existingGameDialog && selectedExistingCandidate ? (
         <ModalDialog
+          className="existing-game-import-dialog"
           labelledBy="existing-game-import-title"
           onClose={() => {
-            if (!existingGameSubmitting) {
+            if (!existingGameSubmitting && !existingDatabasePicking) {
               setExistingGameDialog(null);
               setExistingGameError(null);
+              setExistingDatabaseError(null);
             }
           }}
-          closeDisabled={existingGameSubmitting}
+          closeDisabled={existingGameSubmitting || existingDatabasePicking}
         >
           <h2 id="existing-game-import-title">Import existing Warframe folder</h2>
           <p>
@@ -1521,12 +1719,13 @@ export function PlayView({
               <select
                 id="existing-game-choice"
                 value={existingGameDialog.selectedIndex}
-                disabled={existingGameSubmitting}
+                disabled={existingGameSubmitting || existingDatabasePicking}
                 onChange={(event) => {
                   const selectedIndex = Number(event.target.value);
                   const next = existingGameDialog.candidates[selectedIndex];
                   if (!next) return;
                   setExistingGameError(null);
+                  setExistingDatabaseError(null);
                   setExistingGameDialog({
                     ...existingGameDialog,
                     selectedIndex,
@@ -1564,7 +1763,7 @@ export function PlayView({
               type="text"
               value={existingGameDialog.versionLabel}
               maxLength={64}
-              disabled={existingGameSubmitting}
+              disabled={existingGameSubmitting || existingDatabasePicking}
               placeholder="For example 44.1.4.1"
               onChange={(event) => {
                 setExistingGameDialog({
@@ -1572,16 +1771,15 @@ export function PlayView({
                   versionLabel: event.target.value,
                 });
                 setExistingGameError(null);
+                setExistingDatabaseError(null);
               }}
             />
           </label>
-          {existingCatalogId ? (
+          {existingCatalogMatch ? (
             <p className="dialog-note" role="status">
               Matched catalog build:{" "}
-              <strong>
-                {catalogTitles.get(existingCatalogId) ?? selectedExistingCandidate.detectedVersion}
-              </strong>
-              . Versions will show it as Installed after import.
+              <strong>{existingCatalogMatch.title}</strong> ({existingCatalogMatch.versionText}).
+              Versions will show it as Installed after import.
             </p>
           ) : (
             <p className="dialog-note" role="status">
@@ -1593,6 +1791,102 @@ export function PlayView({
             The original folder is read-only during import. Nothing is moved, renamed, or changed
             there.
           </p>
+          <label className="setting-row toggle-row existing-database-toggle">
+            <span>
+              <strong>Also import an existing SpaceNinjaServer database</strong>
+              <span>Optional. Import player progress from a previous SpaceNinjaServer folder.</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={existingGameDialog.importDatabase}
+              disabled={existingGameSubmitting || existingDatabasePicking}
+              onChange={(event) => {
+                setExistingGameError(null);
+                setExistingDatabaseError(null);
+                setExistingGameDialog({
+                  ...existingGameDialog,
+                  importDatabase: event.target.checked,
+                });
+              }}
+            />
+          </label>
+          {existingGameDialog.importDatabase ? (
+            <div className="existing-database-panel">
+              <button
+                type="button"
+                className="button secondary compact"
+                disabled={existingGameSubmitting || existingDatabasePicking}
+                onClick={() => void chooseExistingDatabaseFolder()}
+              >
+                {existingDatabasePicking ? "Checking folder…" : "Choose SpaceNinjaServer folder"}
+              </button>
+              {selectedExistingDatabase ? (
+                <>
+                  {existingGameDialog.databaseCandidates.length > 1 ? (
+                    <label className="dialog-field" htmlFor="existing-database-choice">
+                      <span>SpaceNinjaServer database</span>
+                      <select
+                        id="existing-database-choice"
+                        value={existingGameDialog.databaseSelectedIndex}
+                        disabled={existingGameSubmitting || existingDatabasePicking}
+                        onChange={(event) => {
+                          const databaseSelectedIndex = Number(event.target.value);
+                          setExistingDatabaseError(null);
+                          setExistingGameDialog({
+                            ...existingGameDialog,
+                            databaseSelectedIndex,
+                          });
+                        }}
+                      >
+                        {existingGameDialog.databaseCandidates.map((candidate, index) => (
+                          <option key={candidate.sourceDir} value={index}>
+                            {candidate.relativeLabel} ·{" "}
+                            {formatByteSize(candidate.sizeBytes, displayUnits.sizeUnit)} ·
+                            Modified {formatDatabaseTime(candidate.modifiedAtMs)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+                  <div className="dialog-note">
+                    <p>
+                      <strong>
+                        {selectedExistingDatabase.relativeLabel === "."
+                          ? "Selected database"
+                          : "Found in"}
+                      </strong>
+                      : <code>{selectedExistingDatabase.sourceDir}</code>
+                    </p>
+                    <p>
+                      {formatByteSize(selectedExistingDatabase.sizeBytes, displayUnits.sizeUnit)} ·
+                      Modified {formatDatabaseTime(selectedExistingDatabase.modifiedAtMs)}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <p className="dialog-note">
+                  Choose a folder containing an existing SpaceNinjaServer database (WiredTiger,
+                  storage.bson, or .wt files).
+                </p>
+              )}
+              <p className="dialog-note">
+                Your current active player data will be backed up automatically first, and the
+                original database folder will stay untouched.
+              </p>
+              {existingDatabaseError ? (
+                <div className="mods-dialog-error" role="alert">
+                  <strong>Couldn’t import the SpaceNinjaServer database</strong>
+                  <p>{existingDatabaseError.message}</p>
+                  {existingDatabaseError.detail ? (
+                    <details className="technical">
+                      <summary>Details</summary>
+                      <code>{existingDatabaseError.detail}</code>
+                    </details>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {existingGameError ? (
             <div className="mods-dialog-error" role="alert">
               <strong>{errorTitle(existingGameError)}</strong>
@@ -1609,10 +1903,11 @@ export function PlayView({
             <button
               type="button"
               className="button secondary"
-              disabled={existingGameSubmitting}
+              disabled={existingGameSubmitting || existingDatabasePicking}
               onClick={() => {
                 setExistingGameDialog(null);
                 setExistingGameError(null);
+                setExistingDatabaseError(null);
               }}
             >
               Cancel
@@ -1620,7 +1915,12 @@ export function PlayView({
             <button
               type="button"
               className="button primary"
-              disabled={existingGameSubmitting || existingVersionLabel === ""}
+              disabled={
+                existingGameSubmitting ||
+                existingDatabasePicking ||
+                existingVersionLabel === "" ||
+                (existingGameDialog.importDatabase && !selectedExistingDatabase)
+              }
               onClick={() => void submitExistingImport()}
             >
               {existingGameSubmitting ? "Starting import…" : "Import"}

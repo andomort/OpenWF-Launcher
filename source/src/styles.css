@@ -5223,6 +5223,33 @@ button.onboarding-step:hover {
   margin-top: 11px;
 }
 
+.existing-game-import-dialog {
+  width: min(580px, 100%);
+}
+
+.existing-database-toggle {
+  margin-top: 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.existing-database-panel {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.existing-database-panel > .button {
+  justify-self: start;
+}
+
+.existing-database-panel .dialog-field,
+.existing-database-panel .dialog-note,
+.existing-database-panel .mods-dialog-error {
+  margin-top: 0;
+}
+
 @media (max-width: 1100px) {
   .mods-controlbar {
     padding: 14px 18px 12px;

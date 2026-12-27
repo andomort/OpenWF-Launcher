@@ -550,6 +550,110 @@ fn parse_numeric_version(text: &str) -> Option<Vec<u64>> {
     Some(parts)
 }
 
+/// Warframe's PE `FileVersion` is a build timestamp (`YYYY.MM.DD.HH`), while
+/// catalog `build_label` values include zero-padded minutes
+/// (`YYYY.MM.DD.HH.MM`). Only the date and hour participate in matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BuildTimestamp {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+}
+
+impl BuildTimestamp {
+    fn new(year: u64, month: u64, day: u64, hour: u64) -> Option<Self> {
+        if !(2012..=2100).contains(&year)
+            || !(1..=12).contains(&month)
+            || !(1..=31).contains(&day)
+            || hour > 23
+        {
+            return None;
+        }
+        Some(Self {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+            hour: hour as u8,
+        })
+    }
+
+    fn matches_date(self, other: Self) -> bool {
+        self.year == other.year && self.month == other.month && self.day == other.day
+    }
+}
+
+fn parse_build_timestamp(text: &str) -> Option<BuildTimestamp> {
+    let normalized = text.trim().replace(',', ".").replace(' ', "");
+    let parts: Vec<&str> = normalized.split('.').collect();
+    if !(4..=5).contains(&parts.len())
+        || !parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let year = parts[0].parse::<u64>().ok()?;
+    let month = parts[1].parse::<u64>().ok()?;
+    let day = parts[2].parse::<u64>().ok()?;
+    let hour = parts[3].parse::<u64>().ok()?;
+    if parts.len() == 5 {
+        let _minute = parts[4].parse::<u64>().ok()?;
+    }
+    BuildTimestamp::new(year, month, day, hour)
+}
+
+fn looks_like_build_date_label(text: &str) -> bool {
+    build_date_label_year(text).is_some()
+}
+
+fn build_date_label_year(text: &str) -> Option<u16> {
+    let normalized = text.trim().replace(',', ".").replace(' ', "");
+    let parts: Vec<&str> = normalized.split('.').collect();
+    if !(3..=5).contains(&parts.len())
+        || !parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        parts[0].parse::<u64>(),
+        parts[1].parse::<u64>(),
+        parts[2].parse::<u64>(),
+    ) else {
+        return None;
+    };
+    if (2012..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        Some(year as u16)
+    } else {
+        None
+    }
+}
+
+fn game_version_parts(text: &str) -> Option<Vec<u64>> {
+    let trimmed = text.trim();
+    if looks_like_build_date_label(trimmed) {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if !(2..=4).contains(&parts.len())
+        || !parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let numeric = parts
+        .iter()
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if (2012..=2100).contains(&numeric[0]) {
+        return None;
+    }
+    Some(numeric)
+}
+
 fn versions_match(left: &str, right: &str) -> bool {
     if left.trim().eq_ignore_ascii_case(right.trim()) {
         return true;
@@ -579,6 +683,45 @@ fn find_catalog_match<'a>(
     matches.into_iter().next()
 }
 
+fn build_label_timestamp(entry: &CatalogEntry) -> Option<BuildTimestamp> {
+    entry.build_label.as_deref().and_then(parse_build_timestamp)
+}
+
+fn timestamp_kind_rank(kind: CatalogKind) -> u8 {
+    match kind {
+        CatalogKind::SteamRelease => 0,
+        CatalogKind::UpdatePatch => 1,
+        CatalogKind::UserInstallation => 2,
+        CatalogKind::CafeRelease => 3,
+    }
+}
+
+fn find_catalog_match_by_timestamp(
+    timestamp: BuildTimestamp,
+    catalog_entries: &[CatalogEntry],
+) -> Option<&CatalogEntry> {
+    for exact_hour in [true, false] {
+        let mut matches: Vec<&CatalogEntry> = catalog_entries
+            .iter()
+            .filter(|entry| {
+                let Some(label) = build_label_timestamp(entry) else {
+                    return false;
+                };
+                label.matches_date(timestamp) && (!exact_hour || label.hour == timestamp.hour)
+            })
+            .collect();
+        matches.sort_by(|left, right| {
+            timestamp_kind_rank(left.kind)
+                .cmp(&timestamp_kind_rank(right.kind))
+                .then_with(|| left.stable_id.cmp(&right.stable_id))
+        });
+        if let Some(entry) = matches.into_iter().next() {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 fn catalog_kind_rank(kind: CatalogKind) -> u8 {
     match kind {
         CatalogKind::UpdatePatch => 0,
@@ -598,26 +741,61 @@ fn detect_game_version(
     let folder_version = version_from_folder_chain(candidate_root, picked_folder);
     let (pe_file_version, pe_product_version) =
         read_pe_version_strings(&candidate_root.join(executable_name));
-    let raw_version = manifest_version
-        .or(folder_version)
-        .or(pe_file_version)
-        .or(pe_product_version);
+    detect_game_version_from_hints(
+        manifest_version.as_deref(),
+        manifest_catalog_id.as_deref(),
+        folder_version.as_deref(),
+        pe_file_version.as_deref(),
+        pe_product_version.as_deref(),
+        catalog_entries,
+    )
+}
+
+fn detect_game_version_from_hints(
+    manifest_version: Option<&str>,
+    manifest_catalog_id: Option<&str>,
+    folder_version: Option<&str>,
+    pe_file_version: Option<&str>,
+    pe_product_version: Option<&str>,
+    catalog_entries: &[CatalogEntry],
+) -> (String, Option<String>) {
     if let Some(catalog_id) = manifest_catalog_id
         && let Some(entry) = catalog_entries
             .iter()
             .find(|entry| entry.stable_id == catalog_id)
-        && raw_version
-            .as_deref()
-            .is_none_or(|version| versions_match(version, &entry.version_text))
+        && manifest_version.is_none_or(|version| versions_match(version, &entry.version_text))
     {
         return (entry.version_text.clone(), Some(entry.stable_id.clone()));
     }
-    if let Some(version) = raw_version.as_deref()
-        && let Some(entry) = find_catalog_match(version, catalog_entries)
+    // Explicit version labels (from an existing manifest, a folder name, or a
+    // PE product/file version that carries a game version) stay authoritative.
+    for version in [
+        manifest_version,
+        folder_version,
+        pe_file_version,
+        pe_product_version,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(entry) = find_catalog_match(version, catalog_entries) {
+            return (entry.version_text.clone(), Some(entry.stable_id.clone()));
+        }
+    }
+    let pe_timestamp = pe_file_version
+        .and_then(parse_build_timestamp)
+        .or_else(|| pe_product_version.and_then(parse_build_timestamp));
+    if let Some(timestamp) = pe_timestamp
+        && let Some(entry) = find_catalog_match_by_timestamp(timestamp, catalog_entries)
     {
         return (entry.version_text.clone(), Some(entry.stable_id.clone()));
     }
-    (raw_version.unwrap_or_default(), None)
+    let fallback = manifest_version
+        .or(folder_version)
+        .or(pe_file_version)
+        .or(pe_product_version)
+        .unwrap_or_default();
+    (fallback.to_owned(), None)
 }
 
 pub(crate) fn inspect_existing_game_folder_in_root(
@@ -718,10 +896,94 @@ fn validate_manifest_catalog_id(catalog_id: &str) -> Result<(), SessionCommandEr
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExistingGameCapabilities {
+    bootstrapper_dll: BootstrapperDll,
+    sideload_required: bool,
+}
+
+/// Resolve Bootstrapper/Sideloadify capabilities for an existing folder with
+/// no catalog match. A numeric Warframe label wins; otherwise the PE
+/// `FileVersion` year is the safety boundary between the pre-2024 WTSAPI32
+/// layout and the modern DWMAPI/Sideloadify layout.
+fn resolve_version_capabilities(
+    version_label: &str,
+    pe_file_timestamp: Option<BuildTimestamp>,
+) -> Option<ExistingGameCapabilities> {
+    if game_version_parts(version_label).is_some() {
+        let capabilities = capabilities_for_game_version(version_label);
+        if let (Some(bootstrapper_dll), Some(sideload_required)) = (
+            capabilities.bootstrapper_dll,
+            capabilities.sideload_required,
+        ) {
+            return Some(ExistingGameCapabilities {
+                bootstrapper_dll,
+                sideload_required,
+            });
+        }
+    }
+    // Prefer the executable's FileVersion year, but if the PE has no usable
+    // version resource and the user typed a date label, that date is still
+    // safer than blindly guessing the modern layout.
+    let year = pe_file_timestamp
+        .map(|timestamp| timestamp.year)
+        .or_else(|| build_date_label_year(version_label))?;
+    let modern = year >= 2024;
+    Some(ExistingGameCapabilities {
+        bootstrapper_dll: if modern {
+            BootstrapperDll::Dwmapi
+        } else {
+            BootstrapperDll::Wtsapi32
+        },
+        sideload_required: modern,
+    })
+}
+
+fn pe_file_timestamp_for_executable(path: &Path) -> Option<BuildTimestamp> {
+    let (file_version, product_version) = read_pe_version_strings(path);
+    file_version
+        .as_deref()
+        .and_then(parse_build_timestamp)
+        .or_else(|| product_version.as_deref().and_then(parse_build_timestamp))
+}
+
+fn resolve_requested_catalog_entry(
+    catalog_id: Option<&str>,
+    requested_version: &str,
+    catalog_entries: &[CatalogEntry],
+) -> Result<Option<CatalogEntry>, SessionCommandError> {
+    let Some(id) = catalog_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(find_catalog_match(requested_version, catalog_entries).cloned());
+    };
+    let entry = catalog_entries
+        .iter()
+        .find(|entry| entry.stable_id == id)
+        .cloned()
+        .ok_or_else(|| {
+            existing_game_error(
+                "existing_game_catalog_mismatch",
+                "That catalog version is not present in the current local catalog. Enter a custom version or refresh the catalog and try again.",
+                false,
+            )
+        })?;
+    if !versions_match(requested_version, &entry.version_text) {
+        return Err(existing_game_error(
+            "existing_game_catalog_mismatch",
+            format!(
+                "The selected catalog build is version {}, but the version label is {requested_version}.",
+                entry.version_text
+            ),
+            false,
+        ));
+    }
+    Ok(Some(entry))
+}
+
 fn resolve_existing_game_target(
     version_label: &str,
     executable_name: &str,
     matched_entry: Option<&CatalogEntry>,
+    pe_file_timestamp: Option<BuildTimestamp>,
 ) -> Result<UserImportTarget, SessionCommandError> {
     let embedded = policy().map_err(|error| {
         existing_game_error(
@@ -765,15 +1027,16 @@ fn resolve_existing_game_target(
             false,
         ));
     }
-    let capabilities = capabilities_for_game_version(version_label);
-    let (bootstrapper_dll, sideload_required) = match capabilities.bootstrapper_dll {
-        Some(dll) => (
-            dll.file_name().to_owned(),
-            capabilities.sideload_required == Some(true),
-        ),
-        // Unknown modern labels default to the modern 64-bit setup.
-        None => (BootstrapperDll::Dwmapi.file_name().to_owned(), true),
-    };
+    let (bootstrapper_dll, sideload_required) =
+        match resolve_version_capabilities(version_label, pe_file_timestamp) {
+            Some(capabilities) => (
+                capabilities.bootstrapper_dll.file_name().to_owned(),
+                capabilities.sideload_required,
+            ),
+            // With neither a numeric Warframe version nor PE version information,
+            // keep the previous modern default for custom builds.
+            None => (BootstrapperDll::Dwmapi.file_name().to_owned(), true),
+        };
     Ok(UserImportTarget {
         executable_name: X64_EXECUTABLE.to_owned(),
         bootstrapper_dll: Some(bootstrapper_dll),
@@ -787,6 +1050,7 @@ struct ValidatedExistingSource {
     files: Vec<(PathBuf, u64)>,
     total_bytes: u64,
     executable_name: &'static str,
+    pe_file_timestamp: Option<BuildTimestamp>,
 }
 
 fn source_reparse_error(relative: &Path) -> SessionCommandError {
@@ -820,6 +1084,7 @@ fn resolve_existing_game_source(
 ) -> Result<ValidatedExistingSource, SessionCommandError> {
     validate_source_path(launcher_root, source_dir)?;
     let executable_name = detect_source_executable(source_dir)?;
+    let pe_file_timestamp = pe_file_timestamp_for_executable(&source_dir.join(executable_name));
     let mut pending = vec![source_dir.to_path_buf()];
     let mut files = Vec::new();
     let mut total_bytes = 0_u64;
@@ -880,6 +1145,7 @@ fn resolve_existing_game_source(
         files,
         total_bytes,
         executable_name,
+        pe_file_timestamp,
     })
 }
 
@@ -1064,6 +1330,7 @@ pub(crate) fn execute_existing_game_import(
         version_label,
         validated_source.executable_name,
         matched_entry,
+        validated_source.pe_file_timestamp,
     )?;
     let special = if let Some(entry) = matched_entry {
         context
@@ -1456,8 +1723,10 @@ async fn run_existing_game_import_job(
         )
     })?;
     let probe_source = source_dir.clone();
-    let executable_name = tokio::task::spawn_blocking(move || {
-        detect_source_executable(&probe_source).map(str::to_owned)
+    let (executable_name, pe_file_timestamp) = tokio::task::spawn_blocking(move || {
+        let executable_name = detect_source_executable(&probe_source)?;
+        let timestamp = pe_file_timestamp_for_executable(&probe_source.join(executable_name));
+        Ok::<_, SessionCommandError>((executable_name.to_owned(), timestamp))
     })
     .await
     .map_err(|error| {
@@ -1467,8 +1736,12 @@ async fn run_existing_game_import_job(
             true,
         )
     })??;
-    let _target =
-        resolve_existing_game_target(&version_label, &executable_name, matched_entry.as_ref())?;
+    let _target = resolve_existing_game_target(
+        &version_label,
+        &executable_name,
+        matched_entry.as_ref(),
+        pe_file_timestamp,
+    )?;
     if let Some(entry) = matched_entry.as_ref()
         && let Some(runtime) = user_policy
             .special_runtime_for(&entry.stable_id, &entry.version_text)
@@ -1490,8 +1763,13 @@ async fn run_existing_game_import_job(
             )
         })?;
         let executable_name = detect_source_executable(&source_dir)?;
-        let target =
-            resolve_existing_game_target(&version_label, executable_name, matched_entry.as_ref())?;
+        let pe_file_timestamp = pe_file_timestamp_for_executable(&source_dir.join(executable_name));
+        let target = resolve_existing_game_target(
+            &version_label,
+            executable_name,
+            matched_entry.as_ref(),
+            pe_file_timestamp,
+        )?;
         let stable_id = matched_entry
             .as_ref()
             .map(|entry| entry.stable_id.as_str())
@@ -1537,38 +1815,12 @@ pub async fn start_existing_game_import(
     ensure_configured(paths.as_ref(), "importing an existing game folder")?;
     let requested_version = version_label.trim().to_owned();
     validate_version_label(&requested_version)?;
-    let matched_entry = match catalog_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(id) => {
-            let view = catalog.current_view();
-            let entry = view
-                .entries
-                .into_iter()
-                .find(|entry| entry.stable_id == id)
-                .ok_or_else(|| {
-                    existing_game_error(
-                        "existing_game_catalog_mismatch",
-                        "That catalog version is not present in the current local catalog. Enter a custom version or refresh the catalog and try again.",
-                        false,
-                    )
-                })?;
-            if !versions_match(&requested_version, &entry.version_text) {
-                return Err(existing_game_error(
-                    "existing_game_catalog_mismatch",
-                    format!(
-                        "The selected catalog build is version {}, but the version label is {requested_version}.",
-                        entry.version_text
-                    ),
-                    false,
-                ));
-            }
-            Some(entry)
-        }
-        None => None,
-    };
+    let catalog_view = catalog.current_view();
+    let matched_entry = resolve_requested_catalog_entry(
+        catalog_id.as_deref(),
+        &requested_version,
+        &catalog_view.entries,
+    )?;
     let target_version = matched_entry
         .as_ref()
         .map(|entry| entry.version_text.clone())
@@ -1650,6 +1902,7 @@ pub async fn start_existing_game_import(
             &validation_version,
             source.executable_name,
             validation_entry.as_ref(),
+            source.pe_file_timestamp,
         )
         .map(|_| ())
     })
@@ -1740,6 +1993,17 @@ mod tests {
             cat_labels_magnet: None,
             discovery_warnings: Vec::new(),
         }
+    }
+
+    fn catalog_entry_with_build_label(
+        stable_id: &str,
+        version: &str,
+        kind: CatalogKind,
+        build_label: &str,
+    ) -> CatalogEntry {
+        let mut entry = catalog_entry(stable_id, version, kind);
+        entry.build_label = Some(build_label.to_owned());
+        entry
     }
 
     fn write_game(root: &Path, executable: &str, marker: &[u8]) {
@@ -2118,6 +2382,174 @@ mod tests {
             b"source"
         );
         fs::remove_dir(&junction).unwrap();
+    }
+
+    #[test]
+    fn pe_file_version_timestamp_matches_catalog_build_label_and_uses_legacy_capabilities() {
+        let entry = catalog_entry_with_build_label(
+            "steam:6636116079410913663",
+            "15.0.0",
+            CatalogKind::SteamRelease,
+            "2014.10.24.08.30",
+        );
+        let (detected, matched) = super::detect_game_version_from_hints(
+            None,
+            None,
+            None,
+            Some("2014.10.24.8"),
+            None,
+            std::slice::from_ref(&entry),
+        );
+        assert_eq!(detected, "15.0.0");
+        assert_eq!(matched.as_deref(), Some("steam:6636116079410913663"));
+        let timestamp = super::parse_build_timestamp("2014.10.24.8").unwrap();
+        let target = super::resolve_existing_game_target(
+            &detected,
+            "Warframe.x64.exe",
+            Some(&entry),
+            Some(timestamp),
+        )
+        .expect("matched legacy build has a target");
+        assert_eq!(target.bootstrapper_dll.as_deref(), Some("wtsapi32.dll"));
+        assert!(!target.sideload_required);
+    }
+
+    #[test]
+    fn pe_timestamp_matching_prefers_exact_hour_then_date_and_catalog_kind_order() {
+        let exact = catalog_entry_with_build_label(
+            "patch:exact",
+            "15.0.1",
+            CatalogKind::UpdatePatch,
+            "2014.10.24.08.30",
+        );
+        let other_hour = catalog_entry_with_build_label(
+            "patch:other",
+            "15.0.2",
+            CatalogKind::UpdatePatch,
+            "2014.10.24.09.30",
+        );
+        let steam_date = catalog_entry_with_build_label(
+            "steam:aaa",
+            "15.0.3",
+            CatalogKind::SteamRelease,
+            "2014.10.24.17.15",
+        );
+        let steam_same_hour = catalog_entry_with_build_label(
+            "steam:zzz",
+            "15.0.4",
+            CatalogKind::SteamRelease,
+            "2014.10.24.08.45",
+        );
+        let entries = vec![exact, other_hour, steam_date, steam_same_hour];
+        let hour_match = super::find_catalog_match_by_timestamp(
+            super::parse_build_timestamp("2014.10.24.8").unwrap(),
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(hour_match.stable_id, "steam:zzz");
+        let date_only = super::find_catalog_match_by_timestamp(
+            super::parse_build_timestamp("2014.10.24.23.00").unwrap(),
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(date_only.stable_id, "steam:aaa");
+    }
+
+    #[test]
+    fn unmatched_pre_2024_pe_timestamp_falls_back_to_wtsapi_without_sideload() {
+        let timestamp = super::parse_build_timestamp("2015.03.19.12").unwrap();
+        for label in ["2015.03.19.12", "2015.03.19", "prototype-build"] {
+            let target = super::resolve_existing_game_target(
+                label,
+                "Warframe.x64.exe",
+                None,
+                Some(timestamp),
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(
+                target.bootstrapper_dll.as_deref(),
+                Some("wtsapi32.dll"),
+                "{label}"
+            );
+            assert!(!target.sideload_required, "{label}");
+        }
+        let (detected, matched) = super::detect_game_version_from_hints(
+            None,
+            None,
+            None,
+            Some("2015.03.19.12"),
+            None,
+            &[],
+        );
+        assert_eq!(detected, "2015.03.19.12");
+        assert!(matched.is_none());
+        let label_only =
+            super::resolve_existing_game_target("2015.03.19.12", "Warframe.x64.exe", None, None)
+                .unwrap();
+        assert_eq!(label_only.bootstrapper_dll.as_deref(), Some("wtsapi32.dll"));
+        assert!(!label_only.sideload_required);
+    }
+
+    #[test]
+    fn unmatched_modern_pe_timestamp_or_numeric_version_uses_dwmapi_and_sideload() {
+        let modern_timestamp = super::parse_build_timestamp("2025.03.19.12").unwrap();
+        let modern = super::resolve_existing_game_target(
+            "2025.03.19.12",
+            "Warframe.x64.exe",
+            None,
+            Some(modern_timestamp),
+        )
+        .unwrap();
+        assert_eq!(modern.bootstrapper_dll.as_deref(), Some("dwmapi.dll"));
+        assert!(modern.sideload_required);
+
+        let legacy_timestamp = super::parse_build_timestamp("2015.03.19.12").unwrap();
+        let numeric = super::resolve_existing_game_target(
+            "43.5.4",
+            "Warframe.x64.exe",
+            None,
+            Some(legacy_timestamp),
+        )
+        .unwrap();
+        assert_eq!(numeric.bootstrapper_dll.as_deref(), Some("dwmapi.dll"));
+        assert!(numeric.sideload_required);
+
+        let legacy =
+            super::resolve_existing_game_target("15.0.0", "Warframe.x64.exe", None, None).unwrap();
+        assert_eq!(legacy.bootstrapper_dll.as_deref(), Some("wtsapi32.dll"));
+        assert!(!legacy.sideload_required);
+    }
+
+    #[test]
+    fn omitted_catalog_id_resolves_user_entered_version_text_to_catalog_capabilities() {
+        let entry = catalog_entry_with_build_label(
+            "steam:6636116079410913663",
+            "15.0.0",
+            CatalogKind::SteamRelease,
+            "2014.10.24.08.30",
+        );
+        let resolved =
+            super::resolve_requested_catalog_entry(None, "15.0.0", std::slice::from_ref(&entry))
+                .expect("catalog lookup succeeds")
+                .expect("version text resolves a catalog entry");
+        assert_eq!(resolved.stable_id, "steam:6636116079410913663");
+        let target = super::resolve_existing_game_target(
+            "15.0.0",
+            "Warframe.x64.exe",
+            Some(&resolved),
+            Some(super::parse_build_timestamp("2014.10.24.8").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(target.bootstrapper_dll.as_deref(), Some("wtsapi32.dll"));
+        assert!(!target.sideload_required);
+
+        let error = super::resolve_requested_catalog_entry(
+            Some("steam:6636116079410913663"),
+            "44.1.4.1",
+            std::slice::from_ref(&entry),
+        )
+        .expect_err("mismatched explicit catalog id must fail");
+        assert_eq!(error.code, "existing_game_catalog_mismatch");
     }
 
     #[test]

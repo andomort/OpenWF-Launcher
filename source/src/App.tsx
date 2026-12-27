@@ -1006,6 +1006,7 @@ export default function App() {
             onOpenVersions={() => setView("versions")}
             onDataChanged={bumpRefresh}
             catalogTitles={catalogTitles}
+            catalogEntries={entries}
             incomingJob={incomingPlayJob?.job ?? null}
             incomingAutoInstall={incomingPlayJob?.installAfter === true}
           />
