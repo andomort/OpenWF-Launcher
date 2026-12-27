@@ -4,6 +4,8 @@ OpenWF Launcher is a portable Windows launcher for playing archived versions of 
 
 Instead of manually setting up Node.js, MongoDB, SpaceNinjaServer, Bootstrapper DLLs, and version-specific patches, you just download one `.exe`, pick a folder, and install/play Warframe builds easily all from one place.
 
+For a full walkthrough, multiplayer setup, and troubleshooting FAQ, see **[GUIDE.md](GUIDE.md)**.
+
 
 ## Getting Started
 
@@ -39,7 +41,7 @@ OpenWF can host a SpaceNinjaServer on your PC for friends on the same network or
 
 ### Host
 
-1. Open **Config → Multiplayer**, find **Host a server**, and turn on **Allow network connections**. Enter your LAN, Radmin VPN, Tailscale, or other multiplayer VPN address in **Host address (myAddress)** and click **Save host settings**. The bind address takes effect the next time SpaceNinjaServer starts.
+1. Open **Config → Multiplayer**, find **Host a server**, and turn on **Allow network connections**. Enter your LAN, Radmin VPN, public IP (if port forwarding), or other multiplayer VPN address in **Host address (myAddress)** and click **Save host settings**. SpaceNinjaServer reloads the bind address live if it is already running.
 2. Open **Config → Services & NRS** and choose **e-nrs** or **o-nrs** for your build's version range. Optionally enable the Chat and Hub servers if you want features that use them. Click **Save**.
 3. Still in **Config → Multiplayer**, use **Windows Firewall (Node.js)** under **Host a server** and click **Check firewall**. If Private or Public is not allowed, click **Allow Node.js in Windows Firewall** and approve the Windows administrator prompt.
 4. Open **Play** and click **Start server only** to keep SpaceNinjaServer running without launching Warframe. The standalone server card has the **Server WebUI** button, and **Config → Multiplayer** shows the address friends should use.
