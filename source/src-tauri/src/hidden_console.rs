@@ -23,6 +23,8 @@ mod windows {
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
@@ -32,8 +34,8 @@ mod windows {
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
-        AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow,
-        SetConsoleCtrlHandler,
+        AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+        GetConsoleWindow, SetConsoleCtrlHandler,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
@@ -48,6 +50,18 @@ mod windows {
     use super::CtrlCStatus;
 
     static CONSOLE_ATTACH_LOCK: Mutex<()> = Mutex::new(());
+    static IGNORE_CONSOLE_CTRL_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+    /// Keep Ctrl+C and Ctrl+Break from terminating the GUI process for its
+    /// entire lifetime. The queued event may arrive after `FreeConsole`, so
+    /// this handler is deliberately never removed.
+    pub(super) unsafe extern "system" fn ignore_console_ctrl_events(ctrl_type: u32) -> i32 {
+        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+            1
+        } else {
+            0
+        }
+    }
 
     #[derive(Debug)]
     struct OwnedHandle(HANDLE);
@@ -405,10 +419,16 @@ mod windows {
         if !unsafe { GetConsoleWindow().is_null() } {
             return Ok(CtrlCStatus::SkippedLauncherHasConsole);
         }
-        // SAFETY: passing NULL with add=TRUE asks Windows to ignore CTRL+C in
-        // this process while attached. The state is restored below.
-        if unsafe { SetConsoleCtrlHandler(None, 1) } == 0 {
-            return Err(io::Error::last_os_error());
+        // Register the ignore handler exactly once for this GUI process. It is
+        // never uninstalled: Windows can deliver the queued CTRL_C_EVENT just
+        // after FreeConsole returns.
+        if !IGNORE_CONSOLE_CTRL_REGISTERED.load(Ordering::SeqCst) {
+            // SAFETY: the callback has the required console-handler signature
+            // and only ignores CTRL_C_EVENT and CTRL_BREAK_EVENT.
+            if unsafe { SetConsoleCtrlHandler(Some(ignore_console_ctrl_events), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            IGNORE_CONSOLE_CTRL_REGISTERED.store(true, Ordering::SeqCst);
         }
         // SAFETY: this process has no console (checked above), and attaching
         // only affects this launcher process while holding the global mutex.
@@ -422,15 +442,14 @@ mod windows {
             if unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) } == 0 {
                 error = Some(io::Error::last_os_error());
             }
-            // SAFETY: detach the server console before restoring default
-            // handler behavior so the launcher keeps no cross-console state.
+            // GenerateConsoleCtrlEvent is asynchronous. Give Windows time to
+            // finish dispatching while our ignore handler is still active.
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: detach the server console. The ignore handler remains
+            // installed for this process's lifetime.
             unsafe {
                 FreeConsole();
             }
-        }
-        // SAFETY: restore the launcher's original default CTRL+C handling.
-        if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 && error.is_none() {
-            error = Some(io::Error::last_os_error());
         }
         match error {
             Some(error) => Err(error),
@@ -458,5 +477,20 @@ mod tests {
         super::windows::push_quoted_argument(&mut buffer, OsStr::new("say \"hi\"")).unwrap();
         let rendered = String::from_utf16_lossy(&buffer);
         assert_eq!(rendered, "\"C:\\A B\\\\\"\"say \\\"hi\\\"\"");
+    }
+
+    #[test]
+    fn ignore_console_ctrl_events_only_ignores_ctrl_c_and_ctrl_break() {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+        let handler = super::windows::ignore_console_ctrl_events;
+        for ctrl_type in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            assert_eq!(unsafe { handler(ctrl_type) }, 1, "event {ctrl_type}");
+        }
+        // CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6),
+        // and unknown event numbers must not be claimed as handled.
+        for ctrl_type in [2_u32, 3, 4, 5, 6, 99] {
+            assert_eq!(unsafe { handler(ctrl_type) }, 0, "event {ctrl_type}");
+        }
     }
 }

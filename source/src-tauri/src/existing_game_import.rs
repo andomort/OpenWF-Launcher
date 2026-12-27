@@ -320,7 +320,7 @@ fn read_manifest_hints(candidate_root: &Path) -> (Option<String>, Option<String>
     (None, None)
 }
 
-fn extract_version_token(text: &str) -> Option<String> {
+fn extract_version_token_with_max_parts(text: &str, max_parts: usize) -> Option<String> {
     let bytes = text.as_bytes();
     let mut index = 0_usize;
     while index < bytes.len() {
@@ -334,7 +334,7 @@ fn extract_version_token(text: &str) -> Option<String> {
         }
         let token = text[start..index].trim_matches('.');
         let parts: Vec<&str> = token.split('.').collect();
-        if (2..=4).contains(&parts.len())
+        if (2..=max_parts).contains(&parts.len())
             && parts.iter().all(|part| {
                 !part.is_empty() && part.len() <= 6 && part.bytes().all(|b| b.is_ascii_digit())
             })
@@ -343,6 +343,10 @@ fn extract_version_token(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_version_token(text: &str) -> Option<String> {
+    extract_version_token_with_max_parts(text, 4)
 }
 
 fn normalize_detected_label(text: &str) -> Option<String> {
@@ -385,7 +389,7 @@ fn version_from_folder_chain(candidate_root: &Path, picked_folder: &Path) -> Opt
 }
 
 fn normalize_pe_version_text(text: &str) -> Option<String> {
-    if let Some(version) = extract_version_token(text) {
+    if let Some(version) = extract_version_token_with_max_parts(text, 5) {
         return Some(version);
     }
     let trimmed = text.trim();
@@ -395,13 +399,52 @@ fn normalize_pe_version_text(text: &str) -> Option<String> {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b',' | b' '))
     {
         let normalized = trimmed.replace(',', ".").replace(' ', "");
-        return extract_version_token(&normalized);
+        return extract_version_token_with_max_parts(&normalized, 5);
     }
     None
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PeVersionInfo {
+    /// Numeric 4-part file version from `VS_FIXEDFILEINFO` (for example
+    /// `2026.10.28.9`).
+    fixed_file_version: Option<String>,
+    /// String `FileVersion` from `StringFileInfo`; may include a fifth minute
+    /// component (for example `2026.10.28.09.54`).
+    file_version: Option<String>,
+    /// String `ProductVersion` from `StringFileInfo`.
+    product_version: Option<String>,
+}
+
+impl PeVersionInfo {
+    /// Prefer a timestamp carrying minute precision, then fall back to the
+    /// numeric fixed version, which only carries the hour.
+    fn timestamp(&self) -> Option<BuildTimestamp> {
+        let mut hour_only = None;
+        for candidate in [
+            self.file_version.as_deref(),
+            self.product_version.as_deref(),
+            self.fixed_file_version.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(timestamp) = parse_build_timestamp(candidate) else {
+                continue;
+            };
+            if timestamp.minute.is_some() {
+                return Some(timestamp);
+            }
+            if hour_only.is_none() {
+                hour_only = Some(timestamp);
+            }
+        }
+        hour_only
+    }
+}
+
 #[cfg(windows)]
-fn read_pe_version_strings(path: &Path) -> (Option<String>, Option<String>) {
+fn read_pe_version_info(path: &Path) -> PeVersionInfo {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -438,6 +481,7 @@ fn read_pe_version_strings(path: &Path) -> (Option<String>, Option<String>) {
             .filter(|text| !text.is_empty())
     }
 
+    let mut info = PeVersionInfo::default();
     let wide_path: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -446,7 +490,7 @@ fn read_pe_version_strings(path: &Path) -> (Option<String>, Option<String>) {
     let mut handle = 0_u32;
     let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle) };
     if size == 0 {
-        return (None, None);
+        return info;
     }
     let words = (size as usize).div_ceil(8);
     let mut block = vec![0_u64; words];
@@ -459,10 +503,41 @@ fn read_pe_version_strings(path: &Path) -> (Option<String>, Option<String>) {
         )
     } == 0
     {
-        return (None, None);
+        return info;
     }
 
-    let mut translations: Option<(u16, u16)> = None;
+    // Always extract the numeric fixed file version so an exact-minute string
+    // version still has an hour-level fallback.
+    let root_key = wide("\\");
+    let mut buffer = ptr::null_mut::<c_void>();
+    let mut length = 0_u32;
+    if unsafe {
+        VerQueryValueW(
+            block.as_ptr() as *const c_void,
+            root_key.as_ptr(),
+            &mut buffer,
+            &mut length,
+        )
+    } != 0
+        && !buffer.is_null()
+        && length >= 16
+    {
+        let signature = unsafe { ptr::read_unaligned(buffer as *const u32) };
+        if signature == 0xFEEF04BD {
+            let file_ms = unsafe { ptr::read_unaligned((buffer as *const u32).add(2)) };
+            let file_ls = unsafe { ptr::read_unaligned((buffer as *const u32).add(3)) };
+            info.fixed_file_version = Some(format!(
+                "{}.{}.{}.{}",
+                file_ms >> 16,
+                file_ms & 0xffff,
+                file_ls >> 16,
+                file_ls & 0xffff
+            ));
+        }
+    }
+
+    // StringFileInfo may carry the fifth (minute) component. Check every
+    // available translation until both strings have been found.
     let translation_key = wide("\\VarFileInfo\\Translation");
     let mut buffer = ptr::null_mut::<c_void>();
     let mut length = 0_u32;
@@ -477,56 +552,31 @@ fn read_pe_version_strings(path: &Path) -> (Option<String>, Option<String>) {
         && !buffer.is_null()
         && length >= 4
     {
-        let language = unsafe { ptr::read_unaligned(buffer as *const u16) };
-        let code_page = unsafe { ptr::read_unaligned((buffer as *const u16).add(1)) };
-        translations = Some((language, code_page));
-    }
-    let mut file_version = None;
-    let mut product_version = None;
-    if let Some((language, code_page)) = translations {
-        let prefix = format!("\\StringFileInfo\\{language:04x}{code_page:04x}\\");
-        file_version = query_string(&block, &format!("{prefix}FileVersion"))
-            .and_then(|text| normalize_pe_version_text(&text));
-        product_version = query_string(&block, &format!("{prefix}ProductVersion"))
-            .and_then(|text| normalize_pe_version_text(&text));
-    }
-    if file_version.is_none() && product_version.is_none() {
-        let root_key = wide("\\");
-        let mut buffer = ptr::null_mut::<c_void>();
-        let mut length = 0_u32;
-        if unsafe {
-            VerQueryValueW(
-                block.as_ptr() as *const c_void,
-                root_key.as_ptr(),
-                &mut buffer,
-                &mut length,
-            )
-        } != 0
-            && !buffer.is_null()
-            && length >= 16
-        {
-            let signature = unsafe { ptr::read_unaligned(buffer as *const u32) };
-            if signature == 0xFEEF04BD {
-                let file_ms = unsafe { ptr::read_unaligned((buffer as *const u32).add(2)) };
-                let file_ls = unsafe { ptr::read_unaligned((buffer as *const u32).add(3)) };
-                let fixed = format!(
-                    "{}.{}.{}.{}",
-                    file_ms >> 16,
-                    file_ms & 0xffff,
-                    file_ls >> 16,
-                    file_ls & 0xffff
-                );
-                file_version = Some(fixed.clone());
-                product_version = Some(fixed);
+        let translation_count = (length as usize) / 4;
+        for index in 0..translation_count {
+            let language = unsafe { ptr::read_unaligned((buffer as *const u16).add(index * 2)) };
+            let code_page =
+                unsafe { ptr::read_unaligned((buffer as *const u16).add(index * 2 + 1)) };
+            let prefix = format!("\\StringFileInfo\\{language:04x}{code_page:04x}\\");
+            if info.file_version.is_none() {
+                info.file_version = query_string(&block, &format!("{prefix}FileVersion"))
+                    .and_then(|text| normalize_pe_version_text(&text));
+            }
+            if info.product_version.is_none() {
+                info.product_version = query_string(&block, &format!("{prefix}ProductVersion"))
+                    .and_then(|text| normalize_pe_version_text(&text));
+            }
+            if info.file_version.is_some() && info.product_version.is_some() {
+                break;
             }
         }
     }
-    (file_version, product_version)
+    info
 }
 
 #[cfg(not(windows))]
-fn read_pe_version_strings(_path: &Path) -> (Option<String>, Option<String>) {
-    (None, None)
+fn read_pe_version_info(_path: &Path) -> PeVersionInfo {
+    PeVersionInfo::default()
 }
 
 fn parse_numeric_version(text: &str) -> Option<Vec<u64>> {
@@ -550,23 +600,25 @@ fn parse_numeric_version(text: &str) -> Option<Vec<u64>> {
     Some(parts)
 }
 
-/// Warframe's PE `FileVersion` is a build timestamp (`YYYY.MM.DD.HH`), while
-/// catalog `build_label` values include zero-padded minutes
-/// (`YYYY.MM.DD.HH.MM`). Only the date and hour participate in matching.
+/// Warframe build timestamps. Numeric PE `VS_FIXEDFILEINFO` values are
+/// `YYYY.MM.DD.HH`; modern catalog `build_label` values and PE string versions
+/// can add a zero-padded minute component and an archive `/hash` suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct BuildTimestamp {
     year: u16,
     month: u8,
     day: u8,
     hour: u8,
+    minute: Option<u8>,
 }
 
 impl BuildTimestamp {
-    fn new(year: u64, month: u64, day: u64, hour: u64) -> Option<Self> {
+    fn new(year: u64, month: u64, day: u64, hour: u64, minute: Option<u64>) -> Option<Self> {
         if !(2012..=2100).contains(&year)
             || !(1..=12).contains(&month)
             || !(1..=31).contains(&day)
             || hour > 23
+            || minute.is_some_and(|minute| minute > 59)
         {
             return None;
         }
@@ -575,6 +627,7 @@ impl BuildTimestamp {
             month: month as u8,
             day: day as u8,
             hour: hour as u8,
+            minute: minute.map(|minute| minute as u8),
         })
     }
 
@@ -584,7 +637,8 @@ impl BuildTimestamp {
 }
 
 fn parse_build_timestamp(text: &str) -> Option<BuildTimestamp> {
-    let normalized = text.trim().replace(',', ".").replace(' ', "");
+    let label = text.trim().split('/').next().unwrap_or("").trim();
+    let normalized = label.replace(',', ".").replace(' ', "");
     let parts: Vec<&str> = normalized.split('.').collect();
     if !(4..=5).contains(&parts.len())
         || !parts.iter().all(|part| {
@@ -597,10 +651,12 @@ fn parse_build_timestamp(text: &str) -> Option<BuildTimestamp> {
     let month = parts[1].parse::<u64>().ok()?;
     let day = parts[2].parse::<u64>().ok()?;
     let hour = parts[3].parse::<u64>().ok()?;
-    if parts.len() == 5 {
-        let _minute = parts[4].parse::<u64>().ok()?;
-    }
-    BuildTimestamp::new(year, month, day, hour)
+    let minute = if parts.len() == 5 {
+        Some(parts[4].parse::<u64>().ok()?)
+    } else {
+        None
+    };
+    BuildTimestamp::new(year, month, day, hour, minute)
 }
 
 fn looks_like_build_date_label(text: &str) -> bool {
@@ -608,7 +664,8 @@ fn looks_like_build_date_label(text: &str) -> bool {
 }
 
 fn build_date_label_year(text: &str) -> Option<u16> {
-    let normalized = text.trim().replace(',', ".").replace(' ', "");
+    let label = text.trim().split('/').next().unwrap_or("").trim();
+    let normalized = label.replace(',', ".").replace(' ', "");
     let parts: Vec<&str> = normalized.split('.').collect();
     if !(3..=5).contains(&parts.len())
         || !parts.iter().all(|part| {
@@ -696,18 +753,51 @@ fn timestamp_kind_rank(kind: CatalogKind) -> u8 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampMatchPrecision {
+    Minute,
+    Hour,
+    Date,
+}
+
+fn catalog_timestamp_matches(
+    label: BuildTimestamp,
+    target: BuildTimestamp,
+    precision: TimestampMatchPrecision,
+) -> bool {
+    if !label.matches_date(target) {
+        return false;
+    }
+    match precision {
+        TimestampMatchPrecision::Date => true,
+        TimestampMatchPrecision::Hour => label.hour == target.hour,
+        TimestampMatchPrecision::Minute => {
+            label.hour == target.hour && target.minute.is_some() && label.minute == target.minute
+        }
+    }
+}
+
 fn find_catalog_match_by_timestamp(
     timestamp: BuildTimestamp,
     catalog_entries: &[CatalogEntry],
 ) -> Option<&CatalogEntry> {
-    for exact_hour in [true, false] {
+    let precisions: &[TimestampMatchPrecision] = if timestamp.minute.is_some() {
+        &[
+            TimestampMatchPrecision::Minute,
+            TimestampMatchPrecision::Hour,
+            TimestampMatchPrecision::Date,
+        ]
+    } else {
+        &[TimestampMatchPrecision::Hour, TimestampMatchPrecision::Date]
+    };
+    for &precision in precisions {
         let mut matches: Vec<&CatalogEntry> = catalog_entries
             .iter()
             .filter(|entry| {
                 let Some(label) = build_label_timestamp(entry) else {
                     return false;
                 };
-                label.matches_date(timestamp) && (!exact_hour || label.hour == timestamp.hour)
+                catalog_timestamp_matches(label, timestamp, precision)
             })
             .collect();
         matches.sort_by(|left, right| {
@@ -739,14 +829,12 @@ fn detect_game_version(
 ) -> (String, Option<String>) {
     let (manifest_version, manifest_catalog_id) = read_manifest_hints(candidate_root);
     let folder_version = version_from_folder_chain(candidate_root, picked_folder);
-    let (pe_file_version, pe_product_version) =
-        read_pe_version_strings(&candidate_root.join(executable_name));
+    let pe_versions = read_pe_version_info(&candidate_root.join(executable_name));
     detect_game_version_from_hints(
         manifest_version.as_deref(),
         manifest_catalog_id.as_deref(),
         folder_version.as_deref(),
-        pe_file_version.as_deref(),
-        pe_product_version.as_deref(),
+        &pe_versions,
         catalog_entries,
     )
 }
@@ -755,8 +843,7 @@ fn detect_game_version_from_hints(
     manifest_version: Option<&str>,
     manifest_catalog_id: Option<&str>,
     folder_version: Option<&str>,
-    pe_file_version: Option<&str>,
-    pe_product_version: Option<&str>,
+    pe_versions: &PeVersionInfo,
     catalog_entries: &[CatalogEntry],
 ) -> (String, Option<String>) {
     if let Some(catalog_id) = manifest_catalog_id
@@ -772,8 +859,9 @@ fn detect_game_version_from_hints(
     for version in [
         manifest_version,
         folder_version,
-        pe_file_version,
-        pe_product_version,
+        pe_versions.file_version.as_deref(),
+        pe_versions.product_version.as_deref(),
+        pe_versions.fixed_file_version.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -782,18 +870,16 @@ fn detect_game_version_from_hints(
             return (entry.version_text.clone(), Some(entry.stable_id.clone()));
         }
     }
-    let pe_timestamp = pe_file_version
-        .and_then(parse_build_timestamp)
-        .or_else(|| pe_product_version.and_then(parse_build_timestamp));
-    if let Some(timestamp) = pe_timestamp
+    if let Some(timestamp) = pe_versions.timestamp()
         && let Some(entry) = find_catalog_match_by_timestamp(timestamp, catalog_entries)
     {
         return (entry.version_text.clone(), Some(entry.stable_id.clone()));
     }
     let fallback = manifest_version
         .or(folder_version)
-        .or(pe_file_version)
-        .or(pe_product_version)
+        .or(pe_versions.file_version.as_deref())
+        .or(pe_versions.product_version.as_deref())
+        .or(pe_versions.fixed_file_version.as_deref())
         .unwrap_or_default();
     (fallback.to_owned(), None)
 }
@@ -940,11 +1026,7 @@ fn resolve_version_capabilities(
 }
 
 fn pe_file_timestamp_for_executable(path: &Path) -> Option<BuildTimestamp> {
-    let (file_version, product_version) = read_pe_version_strings(path);
-    file_version
-        .as_deref()
-        .and_then(parse_build_timestamp)
-        .or_else(|| product_version.as_deref().and_then(parse_build_timestamp))
+    read_pe_version_info(path).timestamp()
 }
 
 fn resolve_requested_catalog_entry(
@@ -2006,6 +2088,18 @@ mod tests {
         entry
     }
 
+    fn pe_versions(
+        fixed_file_version: Option<&str>,
+        file_version: Option<&str>,
+        product_version: Option<&str>,
+    ) -> super::PeVersionInfo {
+        super::PeVersionInfo {
+            fixed_file_version: fixed_file_version.map(str::to_owned),
+            file_version: file_version.map(str::to_owned),
+            product_version: product_version.map(str::to_owned),
+        }
+    }
+
     fn write_game(root: &Path, executable: &str, marker: &[u8]) {
         fs::create_dir_all(root.join("Cache.Windows")).unwrap();
         fs::create_dir_all(root.join("payload")).unwrap();
@@ -2392,12 +2486,12 @@ mod tests {
             CatalogKind::SteamRelease,
             "2014.10.24.08.30",
         );
+        let pe = pe_versions(None, Some("2014.10.24.8"), None);
         let (detected, matched) = super::detect_game_version_from_hints(
             None,
             None,
             None,
-            Some("2014.10.24.8"),
-            None,
+            &pe,
             std::slice::from_ref(&entry),
         );
         assert_eq!(detected, "15.0.0");
@@ -2473,14 +2567,8 @@ mod tests {
             );
             assert!(!target.sideload_required, "{label}");
         }
-        let (detected, matched) = super::detect_game_version_from_hints(
-            None,
-            None,
-            None,
-            Some("2015.03.19.12"),
-            None,
-            &[],
-        );
+        let pe = pe_versions(None, Some("2015.03.19.12"), None);
+        let (detected, matched) = super::detect_game_version_from_hints(None, None, None, &pe, &[]);
         assert_eq!(detected, "2015.03.19.12");
         assert!(matched.is_none());
         let label_only =
@@ -2553,6 +2641,253 @@ mod tests {
     }
 
     #[test]
+    fn build_label_timestamp_parsing_handles_archive_suffixes_and_all_precision_forms() {
+        let with_hash = super::parse_build_timestamp("2026.10.28.09.54/8e7").unwrap();
+        assert_eq!(
+            (
+                with_hash.year,
+                with_hash.month,
+                with_hash.day,
+                with_hash.hour,
+                with_hash.minute,
+            ),
+            (2026, 10, 28, 9, Some(54))
+        );
+        let trailing_slash = super::parse_build_timestamp("2013.01.04.10.41/").unwrap();
+        assert_eq!(
+            (
+                trailing_slash.year,
+                trailing_slash.month,
+                trailing_slash.day,
+                trailing_slash.hour,
+                trailing_slash.minute,
+            ),
+            (2013, 1, 4, 10, Some(41))
+        );
+        let unsuffixed = super::parse_build_timestamp("2014.10.24.08.24").unwrap();
+        assert_eq!(
+            (
+                unsuffixed.year,
+                unsuffixed.month,
+                unsuffixed.day,
+                unsuffixed.hour,
+                unsuffixed.minute,
+            ),
+            (2014, 10, 24, 8, Some(24))
+        );
+        let four_part = super::parse_build_timestamp("2026.10.28.9").unwrap();
+        assert_eq!(
+            (
+                four_part.year,
+                four_part.month,
+                four_part.day,
+                four_part.hour,
+                four_part.minute,
+            ),
+            (2026, 10, 28, 9, None)
+        );
+        let leading_zeros = super::parse_build_timestamp("2014.01.04.08.09/AbC").unwrap();
+        assert_eq!(
+            (
+                leading_zeros.year,
+                leading_zeros.month,
+                leading_zeros.day,
+                leading_zeros.hour,
+                leading_zeros.minute,
+            ),
+            (2014, 1, 4, 8, Some(9))
+        );
+        let unpadded = super::parse_build_timestamp("2014.1.4.8/AbC").unwrap();
+        assert_eq!(
+            (
+                unpadded.year,
+                unpadded.month,
+                unpadded.day,
+                unpadded.hour,
+                unpadded.minute,
+            ),
+            (2014, 1, 4, 8, None)
+        );
+        assert!(super::parse_build_timestamp("not-a-build").is_none());
+        assert!(super::parse_build_timestamp("2026.10.28.09.60/8e7").is_none());
+    }
+
+    #[test]
+    fn every_bundled_catalog_build_label_parses() {
+        let snapshot: openwf_core::catalog::CatalogSnapshot =
+            serde_json::from_str(include_str!("../../resources/catalog/seed.json"))
+                .expect("bundled seed catalog must deserialize");
+        let mut parsed = 0_usize;
+        for entry in &snapshot.entries {
+            let Some(label) = entry.build_label.as_deref() else {
+                continue;
+            };
+            let timestamp = super::parse_build_timestamp(label).unwrap_or_else(|| {
+                panic!("build_label {label:?} for {} must parse", entry.stable_id)
+            });
+            let numeric = label.trim().split('/').next().unwrap_or("");
+            assert_eq!(
+                timestamp.minute.is_some(),
+                numeric.split('.').count() == 5,
+                "unexpected minute precision for build_label {label:?}"
+            );
+            parsed += 1;
+        }
+        assert!(
+            parsed >= 200,
+            "expected bundled archive build labels, parsed {parsed}"
+        );
+    }
+
+    #[test]
+    fn slash_suffixed_build_label_matches_fixed_and_exact_minute_string_versions() {
+        let entry = catalog_entry_with_build_label(
+            "patch:44.1.4.1",
+            "44.1.4.1",
+            CatalogKind::UpdatePatch,
+            "2026.10.28.09.54/8e7",
+        );
+        let entries = std::slice::from_ref(&entry);
+        let both = pe_versions(Some("2026.10.28.9"), Some("2026.10.28.09.54"), None);
+        let (detected, matched) =
+            super::detect_game_version_from_hints(None, None, None, &both, entries);
+        assert_eq!(detected, "44.1.4.1");
+        assert_eq!(matched.as_deref(), Some("patch:44.1.4.1"));
+
+        let fixed_only = pe_versions(Some("2026.10.28.9"), None, None);
+        let (detected, matched) =
+            super::detect_game_version_from_hints(None, None, None, &fixed_only, entries);
+        assert_eq!(detected, "44.1.4.1");
+        assert_eq!(matched.as_deref(), Some("patch:44.1.4.1"));
+
+        let string_only = pe_versions(None, Some("2026.10.28.09.54"), None);
+        let (detected, matched) =
+            super::detect_game_version_from_hints(None, None, None, &string_only, entries);
+        assert_eq!(detected, "44.1.4.1");
+        assert_eq!(matched.as_deref(), Some("patch:44.1.4.1"));
+    }
+
+    #[test]
+    fn string_file_version_minute_distinguishes_same_hour_catalog_builds() {
+        let earlier = catalog_entry_with_build_label(
+            "patch:a-earlier",
+            "44.1.3",
+            CatalogKind::UpdatePatch,
+            "2026.10.28.09.12/rZO",
+        );
+        let later = catalog_entry_with_build_label(
+            "patch:z-later",
+            "44.1.4.1",
+            CatalogKind::UpdatePatch,
+            "2026.10.28.09.54/8e7",
+        );
+        let entries = [earlier, later];
+        let with_minute = pe_versions(Some("2026.10.28.9"), Some("2026.10.28.09.54"), None);
+        let (detected, matched) =
+            super::detect_game_version_from_hints(None, None, None, &with_minute, &entries);
+        assert_eq!(detected, "44.1.4.1");
+        assert_eq!(matched.as_deref(), Some("patch:z-later"));
+
+        let fixed_only = pe_versions(Some("2026.10.28.9"), None, None);
+        let (detected, matched) =
+            super::detect_game_version_from_hints(None, None, None, &fixed_only, &entries);
+        assert_eq!(detected, "44.1.3");
+        assert_eq!(matched.as_deref(), Some("patch:a-earlier"));
+    }
+
+    #[test]
+    fn legacy_trailing_slash_and_unsuffixed_build_labels_match_pe_versions() {
+        let trailing = catalog_entry_with_build_label(
+            "patch:13.0.0",
+            "13.0.0",
+            CatalogKind::UpdatePatch,
+            "2013.01.04.10.41/",
+        );
+        let pe = pe_versions(Some("2013.01.04.10"), None, None);
+        let (detected, matched) = super::detect_game_version_from_hints(
+            None,
+            None,
+            None,
+            &pe,
+            std::slice::from_ref(&trailing),
+        );
+        assert_eq!(detected, "13.0.0");
+        assert_eq!(matched.as_deref(), Some("patch:13.0.0"));
+
+        let unsuffixed = catalog_entry_with_build_label(
+            "steam:6636116079410913663",
+            "15.0.0",
+            CatalogKind::SteamRelease,
+            "2014.10.24.08.24",
+        );
+        let pe = pe_versions(Some("2014.10.24.8"), Some("2014.10.24.08.24"), None);
+        let (detected, matched) = super::detect_game_version_from_hints(
+            None,
+            None,
+            None,
+            &pe,
+            std::slice::from_ref(&unsuffixed),
+        );
+        assert_eq!(detected, "15.0.0");
+        assert_eq!(matched.as_deref(), Some("steam:6636116079410913663"));
+    }
+
+    #[test]
+    fn exact_minute_matches_prefer_steam_then_update_patch_then_user_then_cafe() {
+        let entries = vec![
+            catalog_entry_with_build_label(
+                "cafe:1",
+                "44.1.0",
+                CatalogKind::CafeRelease,
+                "2026.10.28.09.54/x",
+            ),
+            catalog_entry_with_build_label(
+                "user:1",
+                "44.1.1",
+                CatalogKind::UserInstallation,
+                "2026.10.28.09.54/x",
+            ),
+            catalog_entry_with_build_label(
+                "patch:1",
+                "44.1.2",
+                CatalogKind::UpdatePatch,
+                "2026.10.28.09.54/x",
+            ),
+            catalog_entry_with_build_label(
+                "steam:1",
+                "44.1.3",
+                CatalogKind::SteamRelease,
+                "2026.10.28.09.54/x",
+            ),
+        ];
+        let timestamp = super::parse_build_timestamp("2026.10.28.09.54/8e7").unwrap();
+        assert_eq!(
+            super::find_catalog_match_by_timestamp(timestamp, &entries)
+                .unwrap()
+                .stable_id,
+            "steam:1"
+        );
+        assert_eq!(
+            super::find_catalog_match_by_timestamp(timestamp, &entries[..3])
+                .unwrap()
+                .stable_id,
+            "patch:1"
+        );
+        assert_eq!(
+            super::find_catalog_match_by_timestamp(timestamp, &entries[..2])
+                .unwrap()
+                .stable_id,
+            "user:1"
+        );
+        assert_eq!(
+            super::find_catalog_match_by_timestamp(timestamp, &entries[..1])
+                .unwrap()
+                .stable_id,
+            "cafe:1"
+        );
+    }
+
+    #[test]
     fn version_token_extraction_handles_folder_names_and_pe_style_strings() {
         assert_eq!(
             super::extract_version_token("Warframe 44.1.4.1 (live)"),
@@ -2562,6 +2897,18 @@ mod tests {
         assert_eq!(
             super::normalize_pe_version_text("43, 5, 4, 0"),
             Some("43.5.4.0".to_owned())
+        );
+        assert_eq!(
+            super::normalize_pe_version_text("2026.10.28.09.54"),
+            Some("2026.10.28.09.54".to_owned())
+        );
+        assert_eq!(
+            super::normalize_pe_version_text("2026, 10, 28, 9, 54"),
+            Some("2026.10.28.9.54".to_owned())
+        );
+        assert_eq!(
+            super::normalize_pe_version_text("2026.10.28.09.54/8e7"),
+            Some("2026.10.28.09.54".to_owned())
         );
         assert!(super::versions_match("44.1.4", "44.1.4.0"));
         assert!(super::versions_match("0043.5.4", "43.5.4"));
