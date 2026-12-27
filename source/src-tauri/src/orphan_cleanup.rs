@@ -118,6 +118,22 @@ pub fn sweep_idle_orphans(root: &Path) -> OrphanSweepReport {
             }
         }
     }
+    let patches = layout.patches_dir();
+    if is_safe_regular_directory(&patches)
+        && let Ok(entries) = fs::read_dir(&patches)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".mega.part") {
+                let path = entry.path();
+                if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_file())
+                {
+                    remove_scratch_entry(&path, &mut report);
+                }
+            }
+        }
+    }
     report
 }
 
@@ -175,6 +191,7 @@ mod tests {
         for scratch in [
             "Launcher/cache/generic-inspect/old-inspection/payload.bin",
             "Launcher/cache/fixes/.tools-mega-1234-9.7z",
+            "Launcher/cache/patches/patch.7z.mega.part",
             "Launcher/work/runtime/old-runtime-staging/file",
             "Launcher/work/updater/old-updater-staging/file",
             "Launcher/work/installs/operation-123/staging/file",
@@ -185,6 +202,9 @@ mod tests {
             "Launcher/cache/bases/base-1/Warframe.x64.exe",
             "Launcher/cache/mango-work/chunk.bin",
             "Launcher/cache/patches/patch.7z",
+            "Launcher/cache/patches/patch.7z.part",
+            "Launcher/cache/patches/patch.7z.parts.json",
+            "Launcher/cache/patches/keep.mega.part.other",
             "Launcher/cache/wim-cache/payload.wim",
             "Launcher/cache/fixes/keep.bin",
             "Launcher/cache/fixes/.tools-mega-keep.zip",
@@ -196,11 +216,12 @@ mod tests {
             seed(root, protected, b"protected");
         }
         let report = sweep_idle_orphans(root);
-        assert_eq!(report.removed, 5);
+        assert_eq!(report.removed, 6);
         assert_eq!(report.skipped_unsafe, 0);
         for scratch in [
             "Launcher/cache/generic-inspect/old-inspection",
             "Launcher/cache/fixes/.tools-mega-1234-9.7z",
+            "Launcher/cache/patches/patch.7z.mega.part",
             "Launcher/work/runtime",
             "Launcher/work/updater",
             "Launcher/work/installs",
@@ -211,6 +232,9 @@ mod tests {
             "Launcher/cache/bases/base-1/Warframe.x64.exe",
             "Launcher/cache/mango-work/chunk.bin",
             "Launcher/cache/patches/patch.7z",
+            "Launcher/cache/patches/patch.7z.part",
+            "Launcher/cache/patches/patch.7z.parts.json",
+            "Launcher/cache/patches/keep.mega.part.other",
             "Launcher/cache/wim-cache/payload.wim",
             "Launcher/cache/fixes/keep.bin",
             "Launcher/cache/fixes/.tools-mega-keep.zip",

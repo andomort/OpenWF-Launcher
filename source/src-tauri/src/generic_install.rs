@@ -38,6 +38,9 @@ pub struct RuntimePatchSpec {
     pub base_manifest_id: String,
     pub depot_id: String,
     pub archive_url: String,
+    /// Optional public Mega mirror advertised by the catalog. The archive URL
+    /// remains required as the guaranteed HTTPS fallback source.
+    pub mega_url: Option<String>,
     pub archive_file_name: String,
     pub archive_size_bytes: Option<u64>,
     pub torrent_info_hash: String,
@@ -230,6 +233,7 @@ pub fn resolve_runtime_patch(entry: &CatalogEntry) -> RuntimePatchResolution {
         depot_id: WARFRAME_CONTENT_DEPOT.to_owned(),
         base_manifest_id,
         archive_url,
+        mega_url: entry.mega_url.clone(),
         archive_file_name: archive.file_name,
         archive_size_bytes: archive.size_bytes,
         torrent_info_hash: archive.info_hash,
@@ -1134,6 +1138,35 @@ mod tests {
             spec.archive_url,
             "https://archive.org/download/Family/99.2.x.7z"
         );
+        assert_eq!(spec.mega_url, None);
+    }
+
+    #[test]
+    fn catalog_mega_url_is_carried_while_the_archive_mirror_stays_required() {
+        let mut entry = row("99.2.2", "99.2.x.7z");
+        entry.mega_url = Some("https://mega.nz/file/synthetic#key".to_owned());
+        let RuntimePatchResolution::Planned(spec) = resolve_runtime_patch(&entry) else {
+            panic!("future directory patch with a Mega mirror must resolve");
+        };
+        assert_eq!(
+            spec.mega_url.as_deref(),
+            Some("https://mega.nz/file/synthetic#key")
+        );
+        assert_eq!(
+            spec.archive_url,
+            "https://archive.org/download/Family/99.2.x.7z"
+        );
+
+        entry.magnet_uri = Some(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=99.2.x.7z".to_owned(),
+        );
+        assert!(matches!(
+            resolve_runtime_patch(&entry),
+            RuntimePatchResolution::Unsupported {
+                code: "archiveDownloadMethodPending",
+                ..
+            }
+        ));
     }
 
     #[test]

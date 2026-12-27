@@ -6,19 +6,25 @@
 //! bytes into a private temporary file before any archive inspection or
 //! extraction. Integrity is enforced with the pinned caller-supplied SHA-1.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::fs;
+use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ctr::Ctr128BE;
-use ctr::cipher::{KeyIvInit, StreamCipher};
+use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::cancel::CancelFlag;
 use crate::http_limits::read_response_text;
@@ -28,6 +34,13 @@ const MEGA_API_BODY_LIMIT: usize = 64 * 1024;
 /// The pinned 2015 Tools archive is about 36 MiB; cap any Mega response well
 /// below that ceiling's next order of magnitude while bounding memory/disk use.
 const MAX_MEGA_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Update patches are multi-gigabyte archives. Keep a separate bounded ceiling
+/// for them so the intentional Tools cap stays intact.
+const MAX_PATCH_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const PATCH_PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024;
+const PATCH_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+const PATCH_WORKERS: usize = 6;
+const PATCH_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MegaFileLink {
@@ -253,6 +266,13 @@ async fn send_request(
 }
 
 fn status_error(status: reqwest::StatusCode, context: &str) -> MegaDownloadError {
+    if status.as_u16() == 509 {
+        return MegaDownloadError::new(
+            "mega_bandwidth_limit",
+            format!("{context} answered HTTP 509 (Mega bandwidth or transfer quota limit)."),
+            false,
+        );
+    }
     let retryable = status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status.is_server_error();
@@ -270,8 +290,8 @@ fn api_error_code(value: &Value) -> Option<i64> {
         .filter(|code| *code < 0)
 }
 
-/// Resolve the temporary-direct download URL and expected plaintext size.
-async fn request_download_info(
+/// Resolve the direct download URL and declared plaintext size.
+async fn request_file_descriptor(
     client: &Client,
     api_url: &Url,
     link: &MegaFileLink,
@@ -345,7 +365,30 @@ async fn request_download_info(
                 false,
             )
         })?;
+    Ok((download_url, size))
+}
+
+/// Resolve the Tools bundle download URL and size under the Tools cap.
+async fn request_download_info(
+    client: &Client,
+    api_url: &Url,
+    link: &MegaFileLink,
+    cancel: Option<&CancelFlag>,
+) -> Result<(Url, u64), MegaDownloadError> {
+    let (download_url, size) = request_file_descriptor(client, api_url, link, cancel).await?;
     let size = validate_mega_size(size)?;
+    Ok((download_url, size))
+}
+
+/// Resolve an update-patch download URL and size under the patch ceiling.
+async fn request_patch_download_info(
+    client: &Client,
+    api_url: &Url,
+    link: &MegaFileLink,
+    cancel: Option<&CancelFlag>,
+) -> Result<(Url, u64), MegaDownloadError> {
+    let (download_url, size) = request_file_descriptor(client, api_url, link, cancel).await?;
+    let size = validate_patch_size(size)?;
     Ok((download_url, size))
 }
 
@@ -533,19 +576,7 @@ where
     if cancel.is_some_and(CancelFlag::is_requested) {
         return Err(cancelled());
     }
-    let client = Client::builder()
-        .user_agent(format!("OpenWF-Launcher/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .redirect(mega_redirect_policy())
-        .build()
-        .map_err(|error| {
-            MegaDownloadError::new(
-                "mega_network_init",
-                format!("Could not initialize the Mega client: {error}"),
-                true,
-            )
-        })?;
+    let client = build_mega_client()?;
     let (download_url, expected_size) =
         request_download_info(&client, &api_url, &link, cancel).await?;
     let (bytes, actual_sha1) = download_and_decrypt(
@@ -576,11 +607,939 @@ where
     })
 }
 
+fn build_mega_client() -> Result<Client, MegaDownloadError> {
+    Client::builder()
+        .user_agent(format!("OpenWF-Launcher/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(mega_redirect_policy())
+        .build()
+        .map_err(|error| {
+            MegaDownloadError::new(
+                "mega_network_init",
+                format!("Could not initialize the Mega client: {error}"),
+                true,
+            )
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MegaPatchDownloadSummary {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+}
+
+fn validate_patch_size(size: u64) -> Result<u64, MegaDownloadError> {
+    if size == 0 {
+        return Err(MegaDownloadError::new(
+            "mega_size_mismatch",
+            "Mega response did not contain a positive file size.",
+            false,
+        ));
+    }
+    if size > MAX_PATCH_DOWNLOAD_BYTES {
+        return Err(MegaDownloadError::new(
+            "mega_size_limit",
+            format!(
+                "Mega offered a {size}-byte update patch, above the {MAX_PATCH_DOWNLOAD_BYTES}-byte patch ceiling."
+            ),
+            false,
+        ));
+    }
+    Ok(size)
+}
+
+fn patch_temporary_path(destination: &Path) -> Result<PathBuf, MegaDownloadError> {
+    if !crate::download::absolute_windows_path(destination) {
+        return Err(MegaDownloadError::new(
+            "mega_destination_invalid",
+            "Mega patch destination must be an absolute Windows path without parent traversal.",
+            false,
+        ));
+    }
+    let filename = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            MegaDownloadError::new(
+                "mega_destination_invalid",
+                "Mega patch destination filename is invalid.",
+                false,
+            )
+        })?;
+    Ok(destination.with_file_name(format!("{filename}.mega.part")))
+}
+
+fn is_safe_regular_file(path: &Path, metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_file() && !crate::file_ops::is_forbidden_link_reparse(path, metadata)
+}
+
+fn ensure_safe_patch_directory(directory: &Path) -> Result<(), MegaDownloadError> {
+    fs::create_dir_all(directory).map_err(|error| {
+        MegaDownloadError::new(
+            "mega_io_failed",
+            format!(
+                "Could not create the Mega patch folder {}: {error}",
+                directory.display()
+            ),
+            true,
+        )
+    })?;
+    for ancestor in directory.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
+            MegaDownloadError::new(
+                "mega_destination_invalid",
+                format!(
+                    "Could not inspect Mega patch folder {}: {error}",
+                    ancestor.display()
+                ),
+                false,
+            )
+        })?;
+        if !metadata.file_type().is_dir()
+            || crate::file_ops::is_forbidden_link_reparse(ancestor, &metadata)
+        {
+            return Err(MegaDownloadError::new(
+                "mega_destination_invalid",
+                format!(
+                    "Mega patch folder is not a safe regular directory: {}",
+                    ancestor.display()
+                ),
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_patch_destination_file(destination: &Path) -> Result<(), MegaDownloadError> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if is_safe_regular_file(destination, &metadata) => Ok(()),
+        Ok(_) => Err(MegaDownloadError::new(
+            "mega_destination_invalid",
+            format!(
+                "Mega patch destination exists but is not a regular file: {}",
+                destination.display()
+            ),
+            false,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(MegaDownloadError::new(
+            "mega_io_failed",
+            format!(
+                "Could not inspect Mega patch destination {}: {error}",
+                destination.display()
+            ),
+            true,
+        )),
+    }
+}
+
+struct PatchTemporaryGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PatchTemporaryGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PatchTemporaryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn prepare_patch_temporary(
+    destination: &Path,
+    preallocate: Option<u64>,
+) -> Result<PatchTemporaryGuard, MegaDownloadError> {
+    let temporary = patch_temporary_path(destination)?;
+    let parent = destination.parent().ok_or_else(|| {
+        MegaDownloadError::new(
+            "mega_destination_invalid",
+            "Mega patch destination has no parent folder.",
+            false,
+        )
+    })?;
+    ensure_safe_patch_directory(parent)?;
+    validate_patch_destination_file(destination)?;
+    match fs::symlink_metadata(&temporary) {
+        Ok(metadata) if is_safe_regular_file(&temporary, &metadata) => {
+            fs::remove_file(&temporary).map_err(|error| {
+                MegaDownloadError::new(
+                    "mega_io_failed",
+                    format!(
+                        "Could not remove the stale Mega temporary patch {}: {error}",
+                        temporary.display()
+                    ),
+                    true,
+                )
+            })?;
+        }
+        Ok(_) => {
+            return Err(MegaDownloadError::new(
+                "mega_destination_invalid",
+                format!(
+                    "Mega temporary patch path exists but is not a regular file: {}",
+                    temporary.display()
+                ),
+                false,
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(MegaDownloadError::new(
+                "mega_io_failed",
+                format!(
+                    "Could not inspect Mega temporary patch path {}: {error}",
+                    temporary.display()
+                ),
+                true,
+            ));
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!(
+                    "Could not create the temporary Mega patch {}: {error}",
+                    temporary.display()
+                ),
+                false,
+            )
+        })?;
+    if let Some(total) = preallocate
+        && let Err(error) = file.set_len(total)
+    {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(MegaDownloadError::new(
+            "mega_io_failed",
+            format!("Could not preallocate the temporary Mega patch: {error}"),
+            true,
+        ));
+    }
+    drop(file);
+    Ok(PatchTemporaryGuard::new(temporary))
+}
+
+/// Best-effort safe cleanup used by callers after a failed Mega attempt.
+pub(crate) fn cleanup_patch_temporary(destination: &Path) -> Result<(), MegaDownloadError> {
+    let Ok(temporary) = patch_temporary_path(destination) else {
+        return Ok(());
+    };
+    match fs::symlink_metadata(&temporary) {
+        Ok(metadata) if is_safe_regular_file(&temporary, &metadata) => fs::remove_file(&temporary)
+            .map_err(|error| {
+                MegaDownloadError::new(
+                    "mega_io_failed",
+                    format!(
+                        "Could not remove the Mega temporary patch {}: {error}",
+                        temporary.display()
+                    ),
+                    true,
+                )
+            }),
+        Ok(_) => Err(MegaDownloadError::new(
+            "mega_destination_invalid",
+            format!(
+                "Refusing to remove a non-regular Mega temporary patch path: {}",
+                temporary.display()
+            ),
+            false,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(MegaDownloadError::new(
+            "mega_io_failed",
+            format!(
+                "Could not inspect Mega temporary patch {}: {error}",
+                temporary.display()
+            ),
+            true,
+        )),
+    }
+}
+
+async fn hash_patch_file(
+    path: &Path,
+    cancel: Option<&CancelFlag>,
+) -> Result<String, MegaDownloadError> {
+    let path = path.to_path_buf();
+    let flag = cancel.cloned();
+    tokio::task::spawn_blocking(move || {
+        let result = crate::file_ops::sha256_file_with_hook(&path, |_| {
+            if flag.as_ref().is_some_and(CancelFlag::is_requested) {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Mega patch verification was cancelled.",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        match result {
+            Ok(sha256) => Ok(sha256),
+            Err(_error) if flag.as_ref().is_some_and(CancelFlag::is_requested) => Err(cancelled()),
+            Err(error) => Err(MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not hash the temporary Mega patch: {error}"),
+                true,
+            )),
+        }
+    })
+    .await
+    .map_err(|error| {
+        MegaDownloadError::new(
+            "mega_download_worker",
+            format!("Mega patch hashing worker stopped unexpectedly: {error}"),
+            true,
+        )
+    })?
+}
+
+async fn verify_hash_and_commit_patch(
+    destination: &Path,
+    temporary: &Path,
+    declared_size: u64,
+    cancel: Option<&CancelFlag>,
+) -> Result<String, MegaDownloadError> {
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    let metadata = fs::symlink_metadata(temporary).map_err(|error| {
+        MegaDownloadError::new(
+            "mega_io_failed",
+            format!(
+                "Could not inspect the temporary Mega patch {}: {error}",
+                temporary.display()
+            ),
+            true,
+        )
+    })?;
+    if !is_safe_regular_file(temporary, &metadata) {
+        return Err(MegaDownloadError::new(
+            "mega_destination_invalid",
+            "The temporary Mega patch is not a safe regular file.",
+            false,
+        ));
+    }
+    if metadata.len() != declared_size {
+        return Err(MegaDownloadError::new(
+            "mega_size_mismatch",
+            format!(
+                "Mega temporary patch is {} bytes after download; expected {declared_size}.",
+                metadata.len()
+            ),
+            true,
+        ));
+    }
+    let sha256 = hash_patch_file(temporary, cancel).await?;
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    let final_metadata = fs::symlink_metadata(temporary).map_err(|error| {
+        MegaDownloadError::new(
+            "mega_io_failed",
+            format!("Could not recheck the temporary Mega patch: {error}"),
+            true,
+        )
+    })?;
+    if !is_safe_regular_file(temporary, &final_metadata) || final_metadata.len() != declared_size {
+        return Err(MegaDownloadError::new(
+            "mega_size_mismatch",
+            format!(
+                "Mega temporary patch changed while it was being verified; expected {declared_size} bytes."
+            ),
+            true,
+        ));
+    }
+    let parent = destination.parent().ok_or_else(|| {
+        MegaDownloadError::new(
+            "mega_destination_invalid",
+            "Mega patch destination has no parent folder.",
+            false,
+        )
+    })?;
+    ensure_safe_patch_directory(parent)?;
+    validate_patch_destination_file(destination)?;
+    crate::file_ops::replace_file(temporary, destination).map_err(|error| {
+        MegaDownloadError::new(
+            "mega_io_failed",
+            format!(
+                "Could not commit the verified Mega patch to {}: {error}",
+                destination.display()
+            ),
+            true,
+        )
+    })?;
+    Ok(sha256)
+}
+
+fn patch_range_url(download_url: &Url, start: u64, end: u64) -> Result<Url, MegaDownloadError> {
+    let mut ranged = download_url.clone();
+    let suffix = format!("{}/{start}-{end}", ranged.path().trim_end_matches('/'),);
+    ranged.set_path(&suffix);
+    Ok(ranged)
+}
+
+async fn wait_for_cancel(cancel: Option<&CancelFlag>) {
+    match cancel {
+        Some(flag) => flag.requested().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn download_and_decrypt_patch_single<F>(
+    client: &Client,
+    download_url: &Url,
+    link: &MegaFileLink,
+    expected_size: u64,
+    temporary_path: &Path,
+    cancel: Option<&CancelFlag>,
+    progress: &mut F,
+) -> Result<(), MegaDownloadError>
+where
+    F: FnMut(u64, u64),
+{
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    let mut response = send_request(client.get(download_url.clone()), cancel).await?;
+    if !response.status().is_success() {
+        return Err(status_error(response.status(), "Mega download"));
+    }
+    if let Some(declared) = response.content_length()
+        && declared != expected_size
+    {
+        return Err(MegaDownloadError::new(
+            "mega_size_mismatch",
+            format!(
+                "Mega declared {declared} download bytes, but the API expected {expected_size}."
+            ),
+            false,
+        ));
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(temporary_path)
+        .await
+        .map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not open the temporary Mega patch: {error}"),
+                true,
+            )
+        })?;
+    let mut cipher = Ctr128BE::<Aes128>::new((&link.key).into(), (&link.iv).into());
+    let mut received = 0_u64;
+    let mut last_emit = Instant::now();
+    let mut last_emitted = 0_u64;
+    progress(0, expected_size);
+    let write_result: Result<(), MegaDownloadError> = async {
+        loop {
+            let next = if let Some(flag) = cancel {
+                tokio::select! {
+                    biased;
+                    () = flag.requested() => return Err(cancelled()),
+                    next = response.chunk() => next,
+                }
+            } else {
+                response.chunk().await
+            };
+            let Some(chunk) = next.map_err(|error| {
+                MegaDownloadError::new(
+                    "mega_download_network",
+                    format!(
+                        "Mega interrupted the patch download after {received} of {expected_size} bytes: {error}"
+                    ),
+                    true,
+                )
+            })?
+            else {
+                break;
+            };
+            let next_received = received.saturating_add(chunk.len() as u64);
+            if next_received > expected_size {
+                return Err(MegaDownloadError::new(
+                    "mega_size_mismatch",
+                    format!(
+                        "Mega sent more than the expected {expected_size} patch bytes."
+                    ),
+                    false,
+                ));
+            }
+            let mut plaintext = chunk.to_vec();
+            cipher.apply_keystream(&mut plaintext);
+            file.write_all(&plaintext).await.map_err(|error| {
+                MegaDownloadError::new(
+                    "mega_io_failed",
+                    format!("Could not write the temporary Mega patch: {error}"),
+                    true,
+                )
+            })?;
+            received = next_received;
+            let now = Instant::now();
+            if received == expected_size
+                || now.saturating_duration_since(last_emit) >= PATCH_PROGRESS_INTERVAL
+            {
+                progress(received, expected_size);
+                last_emit = now;
+                last_emitted = received;
+            }
+        }
+        file.flush().await.map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not flush the temporary Mega patch: {error}"),
+                true,
+            )
+        })?;
+        file.sync_data().await.map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not sync the temporary Mega patch: {error}"),
+                true,
+            )
+        })?;
+        if received != expected_size {
+            return Err(MegaDownloadError::new(
+                "mega_size_mismatch",
+                format!(
+                    "Mega patch download ended at {received} bytes; expected {expected_size}."
+                ),
+                true,
+            ));
+        }
+        if cancel.is_some_and(CancelFlag::is_requested) {
+            return Err(cancelled());
+        }
+        if last_emitted != expected_size {
+            progress(expected_size, expected_size);
+        }
+        Ok(())
+    }
+    .await;
+    drop(file);
+    write_result
+}
+
+enum PatchRangeEvent {
+    Bytes(u64),
+    Failed(MegaDownloadError),
+}
+
+struct PatchRangeWorker {
+    client: Client,
+    download_url: Url,
+    temporary_path: PathBuf,
+    link: MegaFileLink,
+    queue: Arc<Mutex<VecDeque<(u64, u64)>>>,
+    events: mpsc::UnboundedSender<PatchRangeEvent>,
+    cancel: Option<CancelFlag>,
+}
+
+impl PatchRangeWorker {
+    async fn run(self) {
+        let mut file = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.temporary_path)
+            .await
+        {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = self
+                    .events
+                    .send(PatchRangeEvent::Failed(MegaDownloadError::new(
+                        "mega_io_failed",
+                        format!("Could not open the preallocated Mega patch: {error}"),
+                        true,
+                    )));
+                return;
+            }
+        };
+        loop {
+            let next = self
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop_front();
+            let Some((start, end)) = next else {
+                break;
+            };
+            match self.fetch_chunk(&mut file, start, end).await {
+                Ok(()) => {}
+                Err(error) => {
+                    let _ = self.events.send(PatchRangeEvent::Failed(error));
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn fetch_chunk(
+        &self,
+        file: &mut tokio::fs::File,
+        start: u64,
+        end: u64,
+    ) -> Result<(), MegaDownloadError> {
+        if self.cancel.as_ref().is_some_and(CancelFlag::is_requested) {
+            return Err(cancelled());
+        }
+        let expected_length = end.saturating_sub(start) + 1;
+        let range_url = patch_range_url(&self.download_url, start, end)?;
+        let mut response = send_request(self.client.get(range_url), self.cancel.as_ref()).await?;
+        if !response.status().is_success() {
+            return Err(status_error(response.status(), "Mega range download"));
+        }
+        if let Some(declared) = response.content_length()
+            && declared != expected_length
+        {
+            return Err(MegaDownloadError::new(
+                "mega_size_mismatch",
+                format!(
+                    "Mega range {start}-{end} declared {declared} bytes; expected {expected_length}."
+                ),
+                false,
+            ));
+        }
+        file.seek(SeekFrom::Start(start)).await.map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not seek the temporary Mega patch to byte {start}: {error}"),
+                true,
+            )
+        })?;
+        let mut cipher = Ctr128BE::<Aes128>::new((&self.link.key).into(), (&self.link.iv).into());
+        cipher.seek(start);
+        let mut received = 0_u64;
+        loop {
+            let next = if let Some(flag) = self.cancel.as_ref() {
+                tokio::select! {
+                    biased;
+                    () = flag.requested() => return Err(cancelled()),
+                    next = response.chunk() => next,
+                }
+            } else {
+                response.chunk().await
+            };
+            let Some(chunk) = next.map_err(|error| {
+                MegaDownloadError::new(
+                    "mega_download_network",
+                    format!(
+                        "Mega range {start}-{end} was interrupted after {received} of {expected_length} bytes: {error}"
+                    ),
+                    true,
+                )
+            })?
+            else {
+                break;
+            };
+            let next_received = received.saturating_add(chunk.len() as u64);
+            if next_received > expected_length {
+                return Err(MegaDownloadError::new(
+                    "mega_size_mismatch",
+                    format!(
+                        "Mega range {start}-{end} sent more than the requested {expected_length} bytes."
+                    ),
+                    false,
+                ));
+            }
+            let mut plaintext = chunk.to_vec();
+            cipher.apply_keystream(&mut plaintext);
+            file.write_all(&plaintext).await.map_err(|error| {
+                MegaDownloadError::new(
+                    "mega_io_failed",
+                    format!("Could not write Mega range {start}-{end} at offset {start}: {error}"),
+                    true,
+                )
+            })?;
+            received = next_received;
+            if self
+                .events
+                .send(PatchRangeEvent::Bytes(chunk.len() as u64))
+                .is_err()
+            {
+                return Err(cancelled());
+            }
+        }
+        file.flush().await.map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not flush Mega range {start}-{end}: {error}"),
+                true,
+            )
+        })?;
+        if received != expected_length {
+            return Err(MegaDownloadError::new(
+                "mega_download_network",
+                format!(
+                    "Mega range {start}-{end} ended at {received} bytes; expected {expected_length}."
+                ),
+                true,
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn abort_patch_workers(workers: &mut JoinSet<()>) {
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+}
+
+async fn download_and_decrypt_patch_parallel<F>(
+    client: &Client,
+    download_url: &Url,
+    link: &MegaFileLink,
+    total_bytes: u64,
+    temporary_path: &Path,
+    cancel: Option<&CancelFlag>,
+    progress: &mut F,
+) -> Result<(), MegaDownloadError>
+where
+    F: FnMut(u64, u64),
+{
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    let chunk_count = usize::try_from(total_bytes.div_ceil(PATCH_CHUNK_SIZE)).map_err(|_| {
+        MegaDownloadError::new(
+            "mega_size_mismatch",
+            "Mega update patch size cannot be represented by fixed-size chunks.",
+            false,
+        )
+    })?;
+    let mut queue = VecDeque::with_capacity(chunk_count);
+    for index in 0..chunk_count {
+        let start = index as u64 * PATCH_CHUNK_SIZE;
+        let end = (start + PATCH_CHUNK_SIZE)
+            .min(total_bytes)
+            .saturating_sub(1);
+        queue.push_back((start, end));
+    }
+    let queue = Arc::new(Mutex::new(queue));
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let worker_count = PATCH_WORKERS.min(chunk_count).max(1);
+    let mut workers = JoinSet::new();
+    for _ in 0..worker_count {
+        workers.spawn(
+            PatchRangeWorker {
+                client: client.clone(),
+                download_url: download_url.clone(),
+                temporary_path: temporary_path.to_path_buf(),
+                link: link.clone(),
+                queue: Arc::clone(&queue),
+                events: events.clone(),
+                cancel: cancel.cloned(),
+            }
+            .run(),
+        );
+    }
+    drop(events);
+    progress(0, total_bytes);
+    let mut done = 0_u64;
+    let mut last_emit = Instant::now();
+    let mut last_emitted = 0_u64;
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_for_cancel(cancel) => {
+                abort_patch_workers(&mut workers).await;
+                return Err(cancelled());
+            }
+            event = receiver.recv() => {
+                match event {
+                    Some(PatchRangeEvent::Bytes(delta)) => {
+                        done = done.saturating_add(delta);
+                        let now = Instant::now();
+                        if done == total_bytes
+                            || now.saturating_duration_since(last_emit) >= PATCH_PROGRESS_INTERVAL
+                        {
+                            progress(done, total_bytes);
+                            last_emit = now;
+                            last_emitted = done;
+                        }
+                    }
+                    Some(PatchRangeEvent::Failed(error)) => {
+                        abort_patch_workers(&mut workers).await;
+                        return Err(error);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    while let Some(joined) = workers.join_next().await {
+        if let Err(error) = joined {
+            return Err(MegaDownloadError::new(
+                "mega_download_worker",
+                format!("Mega range worker stopped unexpectedly: {error}"),
+                true,
+            ));
+        }
+    }
+    if done != total_bytes {
+        return Err(MegaDownloadError::new(
+            "mega_download_network",
+            format!("Mega range workers finished after {done} of {total_bytes} patch bytes."),
+            true,
+        ));
+    }
+    if last_emitted != total_bytes {
+        progress(total_bytes, total_bytes);
+    }
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(temporary_path)
+        .await
+        .map_err(|error| {
+            MegaDownloadError::new(
+                "mega_io_failed",
+                format!("Could not reopen the temporary Mega patch for sync: {error}"),
+                true,
+            )
+        })?;
+    file.sync_data().await.map_err(|error| {
+        MegaDownloadError::new(
+            "mega_io_failed",
+            format!("Could not sync the temporary Mega patch: {error}"),
+            true,
+        )
+    })?;
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
+/// Download one public Mega update patch with parallel range workers for large
+/// files, decrypt it locally with AES-128-CTR, verify its exact length, and
+/// atomically publish the verified plaintext archive at `destination`.
+pub(crate) async fn download_patch_archive<F>(
+    mega_url: &str,
+    destination: &Path,
+    expected_size: Option<u64>,
+    cancel: Option<&CancelFlag>,
+    progress: F,
+) -> Result<MegaPatchDownloadSummary, MegaDownloadError>
+where
+    F: FnMut(u64, u64),
+{
+    download_patch_archive_from_api(
+        mega_url,
+        MEGA_API_URL,
+        destination,
+        expected_size,
+        cancel,
+        progress,
+    )
+    .await
+}
+
+/// Same acquisition flow with an injectable API endpoint. Non-test callers
+/// must use the pinned production endpoint; unit tests use a loopback server.
+pub(crate) async fn download_patch_archive_from_api<F>(
+    mega_url: &str,
+    api_url: &str,
+    destination: &Path,
+    expected_size: Option<u64>,
+    cancel: Option<&CancelFlag>,
+    mut progress: F,
+) -> Result<MegaPatchDownloadSummary, MegaDownloadError>
+where
+    F: FnMut(u64, u64),
+{
+    let link = MegaFileLink::parse(mega_url)
+        .map_err(|message| MegaDownloadError::new("mega_link_invalid", message, false))?;
+    let _ = patch_temporary_path(destination)?;
+    let api_url = validate_api_url(api_url)?;
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    let client = build_mega_client()?;
+    let (download_url, declared_size) =
+        request_patch_download_info(&client, &api_url, &link, cancel).await?;
+    if let Some(expected) = expected_size
+        && expected != declared_size
+    {
+        return Err(MegaDownloadError::new(
+            "mega_size_mismatch",
+            format!(
+                "Mega offered {declared_size} bytes for the update patch, but the catalog expects {expected}."
+            ),
+            false,
+        ));
+    }
+    if cancel.is_some_and(CancelFlag::is_requested) {
+        return Err(cancelled());
+    }
+    let preallocate = (declared_size >= PATCH_PARALLEL_THRESHOLD).then_some(declared_size);
+    let mut guard = prepare_patch_temporary(destination, preallocate)?;
+    let download_result = if declared_size >= PATCH_PARALLEL_THRESHOLD {
+        download_and_decrypt_patch_parallel(
+            &client,
+            &download_url,
+            &link,
+            declared_size,
+            guard.path(),
+            cancel,
+            &mut progress,
+        )
+        .await
+    } else {
+        download_and_decrypt_patch_single(
+            &client,
+            &download_url,
+            &link,
+            declared_size,
+            guard.path(),
+            cancel,
+            &mut progress,
+        )
+        .await
+    };
+    if let Err(error) = download_result {
+        drop(guard);
+        return Err(error);
+    }
+    let sha256 =
+        verify_hash_and_commit_patch(destination, guard.path(), declared_size, cancel).await?;
+    guard.disarm();
+    progress(declared_size, declared_size);
+    Ok(MegaPatchDownloadSummary {
+        path: destination.to_path_buf(),
+        bytes: declared_size,
+        sha256,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_MEGA_DOWNLOAD_BYTES, MegaFileLink, download_from_api, redirect_target_is_allowed,
-        validate_direct_download_url, validate_mega_size,
+        MAX_MEGA_DOWNLOAD_BYTES, MAX_PATCH_DOWNLOAD_BYTES, MegaFileLink, PATCH_CHUNK_SIZE,
+        PATCH_PARALLEL_THRESHOLD, PATCH_WORKERS, download_from_api,
+        download_patch_archive_from_api, redirect_target_is_allowed, validate_direct_download_url,
+        validate_mega_size, validate_patch_size,
     };
     use crate::cancel::CancelFlag;
     use aes::Aes128;
@@ -589,12 +1548,15 @@ mod tests {
     use ctr::Ctr128BE;
     use ctr::cipher::{KeyIvInit, StreamCipher};
     use sha1::{Digest, Sha1};
+    use sha2::Sha256;
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     const ID: &str = "1gAFzTaI";
@@ -905,5 +1867,429 @@ mod tests {
         assert_eq!(error.code, "mega_size_limit");
         thread.join().unwrap();
         assert!(!output.exists());
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn request_target(request: &str) -> &str {
+        request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+    }
+
+    fn request_host(request: &str) -> String {
+        request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("host")
+                    .then(|| value.trim().to_owned())
+            })
+            .expect("loopback request carries Host header")
+    }
+
+    fn respond_status(
+        stream: &mut TcpStream,
+        status: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) {
+        let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    struct PatchTestServer {
+        base_url: String,
+        stop: Arc<AtomicBool>,
+        accept: Option<JoinHandle<()>>,
+        connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    }
+
+    impl Drop for PatchTestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+            let handles: Vec<_> = {
+                let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *connections)
+            };
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_patch_test<F>(handler: F) -> PatchTestServer
+    where
+        F: Fn(TcpStream, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind Mega test server");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("Mega test address");
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<dyn Fn(TcpStream, String) + Send + Sync> = Arc::new(handler);
+        let accept_stop = Arc::clone(&stop);
+        let accept_connections = Arc::clone(&connections);
+        let accept = thread::spawn(move || {
+            while !accept_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let handler = Arc::clone(&handler);
+                        let connections = Arc::clone(&accept_connections);
+                        let connection = thread::spawn(move || {
+                            let mut stream = stream;
+                            let _ = stream.set_nonblocking(false);
+                            let request = read_request(&mut stream);
+                            if !request.is_empty() {
+                                handler(stream, request);
+                            }
+                        });
+                        connections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(connection);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        PatchTestServer {
+            base_url: format!("http://{address}"),
+            stop,
+            accept: Some(accept),
+            connections,
+        }
+    }
+
+    fn patch_mega_url(key_bytes: [u8; 32]) -> String {
+        format!(
+            "https://mega.nz/file/{ID}#{}",
+            URL_SAFE_NO_PAD.encode(key_bytes)
+        )
+    }
+
+    #[test]
+    fn patch_size_ceiling_and_range_constants_match_patch_policy() {
+        assert_eq!(MAX_PATCH_DOWNLOAD_BYTES, 32 * 1024 * 1024 * 1024);
+        assert_eq!(PATCH_PARALLEL_THRESHOLD, 16 * 1024 * 1024);
+        assert_eq!(PATCH_CHUNK_SIZE, 4_194_304);
+        assert_eq!(PATCH_CHUNK_SIZE % 16, 0);
+        assert_eq!(PATCH_WORKERS, 6);
+        assert_eq!(
+            validate_patch_size(MAX_PATCH_DOWNLOAD_BYTES).unwrap(),
+            MAX_PATCH_DOWNLOAD_BYTES
+        );
+        assert_eq!(
+            validate_patch_size(MAX_PATCH_DOWNLOAD_BYTES + 1)
+                .unwrap_err()
+                .code,
+            "mega_size_limit"
+        );
+        assert_eq!(
+            validate_patch_size(0).unwrap_err().code,
+            "mega_size_mismatch"
+        );
+        assert_eq!(MAX_MEGA_DOWNLOAD_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn patch_parallel_download_decrypts_chunks_and_matches_sha256() {
+        let total = PATCH_PARALLEL_THRESHOLD + 4_099;
+        let bytes: [u8; 32] =
+            std::array::from_fn(|index| (index as u8).wrapping_mul(11).wrapping_add(5));
+        let link = link_for(bytes);
+        let mega_url = patch_mega_url(bytes);
+        let plaintext: Vec<u8> = (0..total)
+            .map(|index| ((index.wrapping_mul(31).wrapping_add(7)) % 251) as u8)
+            .collect();
+        let ciphertext = Arc::new(encrypt(&link, &plaintext));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server_ciphertext = Arc::clone(&ciphertext);
+        let server = serve_patch_test(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            if target == "/cs" {
+                let download_url = format!("http://{}/download", request_host(&request));
+                let body = format!(r#"[{{"g":"{download_url}","s":{total}}}]"#);
+                respond_status(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+                return;
+            }
+            let Some(range) = target.strip_prefix("/download/") else {
+                panic!("unexpected Mega request target {target}");
+            };
+            let (start, end) = range
+                .split_once('-')
+                .and_then(|(start, end)| {
+                    Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
+                })
+                .unwrap_or_else(|| panic!("invalid Mega range suffix {target}"));
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(target);
+            let slice = &server_ciphertext[start as usize..=end as usize];
+            respond_status(
+                &mut stream,
+                "200 OK",
+                &[("Content-Length", slice.len().to_string())],
+                slice,
+            );
+        });
+        let api_url = format!("{}/cs", server.base_url);
+        let temp = tempdir().unwrap();
+        let destination = temp.path().join("patch.7z");
+        let mut progress = Vec::new();
+        let summary = download_patch_archive_from_api(
+            &mega_url,
+            &api_url,
+            &destination,
+            Some(total),
+            None,
+            |done, all| progress.push((done, all)),
+        )
+        .await
+        .expect("parallel loopback Mega patch succeeds");
+        drop(server);
+        assert_eq!(summary.bytes, total);
+        assert_eq!(summary.sha256, sha256_hex(&plaintext));
+        assert_eq!(summary.path, destination);
+        assert_eq!(fs::read(&destination).unwrap(), plaintext);
+        assert!(!temp.path().join("patch.7z.mega.part").exists());
+        assert_eq!(progress.first().copied(), Some((0, total)));
+        assert_eq!(progress.last().copied(), Some((total, total)));
+
+        let requests = requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(requests.len(), 5, "five 4 MiB chunks were requested");
+        let mut expected = Vec::new();
+        let mut start = 0_u64;
+        while start < total {
+            let end = (start + PATCH_CHUNK_SIZE).min(total) - 1;
+            expected.push(format!("/download/{start}-{end}"));
+            start += PATCH_CHUNK_SIZE;
+        }
+        let mut actual = requests.clone();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn patch_parallel_509_aborts_and_removes_temporary_file() {
+        let total = PATCH_PARALLEL_THRESHOLD + 1;
+        let bytes: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let mega_url = patch_mega_url(bytes);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let server = serve_patch_test(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            if target == "/cs" {
+                let download_url = format!("http://{}/download", request_host(&request));
+                let body = format!(r#"[{{"g":"{download_url}","s":{total}}}]"#);
+                respond_status(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+                return;
+            }
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(target);
+            respond_status(&mut stream, "509 Bandwidth Limit Exceeded", &[], &[]);
+        });
+        let api_url = format!("{}/cs", server.base_url);
+        let temp = tempdir().unwrap();
+        let destination = temp.path().join("patch.7z");
+        let error = download_patch_archive_from_api(
+            &mega_url,
+            &api_url,
+            &destination,
+            Some(total),
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("HTTP 509 must fail the Mega attempt");
+        assert_eq!(error.code, "mega_bandwidth_limit");
+        assert!(!error.retryable);
+        assert!(
+            !requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "range workers sent at least one request"
+        );
+        drop(server);
+        assert!(!destination.exists());
+        assert!(!temp.path().join("patch.7z.mega.part").exists());
+    }
+
+    #[tokio::test]
+    async fn patch_expected_size_mismatch_is_rejected_before_any_download() {
+        let bytes: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let mega_url = patch_mega_url(bytes);
+        let download_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&download_requests);
+        let server = serve_patch_test(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            if target == "/cs" {
+                let download_url = format!("http://{}/download", request_host(&request));
+                let body = format!(r#"[{{"g":"{download_url}","s":1024}}]"#);
+                respond_status(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+                return;
+            }
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(target);
+            respond_status(&mut stream, "500 Test Error", &[], &[]);
+        });
+        let api_url = format!("{}/cs", server.base_url);
+        let temp = tempdir().unwrap();
+        let destination = temp.path().join("patch.7z");
+        let error = download_patch_archive_from_api(
+            &mega_url,
+            &api_url,
+            &destination,
+            Some(2048),
+            None,
+            |_, _| panic!("size mismatch must not report progress"),
+        )
+        .await
+        .expect_err("catalog size mismatch must stop before download");
+        assert_eq!(error.code, "mega_size_mismatch");
+        assert!(!error.retryable);
+        assert!(
+            download_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "no download endpoint request may be made"
+        );
+        drop(server);
+        assert!(!destination.exists());
+        assert!(!temp.path().join("patch.7z.mega.part").exists());
+    }
+
+    #[tokio::test]
+    async fn patch_cancellation_removes_temporary_file_and_keeps_destination_absent() {
+        let bytes: [u8; 32] =
+            std::array::from_fn(|index| (index as u8).wrapping_mul(5).wrapping_add(1));
+        let link = link_for(bytes);
+        let mega_url = patch_mega_url(bytes);
+        let plaintext = b"canceled patch bytes".repeat(4_000);
+        let ciphertext = Arc::new(encrypt(&link, &plaintext));
+        let started = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let server_ciphertext = Arc::clone(&ciphertext);
+        let server_started = Arc::clone(&started);
+        let server_gate = Arc::clone(&gate);
+        let total = plaintext.len();
+        let server = serve_patch_test(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            if target == "/cs" {
+                let download_url = format!("http://{}/download", request_host(&request));
+                let body = format!(r#"[{{"g":"{download_url}","s":{total}}}]"#);
+                respond_status(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+                return;
+            }
+            assert_eq!(target, "/download");
+            let first_end = 4_096.min(server_ciphertext.len());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_ciphertext.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&server_ciphertext[..first_end]);
+            let _ = stream.flush();
+            server_started.store(true, Ordering::SeqCst);
+            let (lock, ready) = &*server_gate;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                let (next, timeout) = ready
+                    .wait_timeout(released, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                released = next;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            drop(released);
+            let _ = stream.write_all(&server_ciphertext[first_end..]);
+            let _ = stream.flush();
+        });
+        let api_url = format!("{}/cs", server.base_url);
+        let temp = tempdir().unwrap();
+        let destination = temp.path().join("patch.7z");
+        let cancel = CancelFlag::new();
+        let trigger_cancel = cancel.clone();
+        let trigger_started = Arc::clone(&started);
+        let trigger = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !trigger_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            trigger_cancel.request();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            download_patch_archive_from_api(
+                &mega_url,
+                &api_url,
+                &destination,
+                Some(total as u64),
+                Some(&cancel),
+                |_, _| {},
+            ),
+        )
+        .await
+        .expect("cancellation must stop promptly");
+        trigger.join().unwrap();
+        let error = result.expect_err("cancelled Mega patch download must stop");
+        assert!(error.is_cancelled());
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            ready.notify_all();
+        }
+        drop(server);
+        assert!(started.load(Ordering::SeqCst));
+        assert!(!destination.exists());
+        assert!(!temp.path().join("patch.7z.mega.part").exists());
     }
 }

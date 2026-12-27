@@ -1229,6 +1229,208 @@ async fn ensure_steam_base(
     Ok((base_directory, base_relative, base_reused))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcquiredPatchArchive {
+    bytes: u64,
+    sha256: String,
+}
+
+fn safe_regular_file_len(path: &Path) -> Option<u64> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    (metadata.file_type().is_file() && !crate::file_ops::is_forbidden_link_reparse(path, &metadata))
+        .then_some(metadata.len())
+}
+
+fn archive_partial_sidecar_exists(destination: &Path, suffix: &str) -> bool {
+    let Some(filename) = destination.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    safe_regular_file_len(&destination.with_file_name(format!("{filename}{suffix}"))).is_some()
+}
+
+fn complete_patch_is_cached(destination: &Path, expected_size: Option<u64>) -> bool {
+    expected_size.is_some_and(|expected| safe_regular_file_len(destination) == Some(expected))
+}
+
+/// Paused archive.org transfers may be a single-stream partial in the final
+/// path, or the parallel downloader's `.part` and `.parts.json` sidecars.
+fn paused_archive_transfer_exists(destination: &Path, expected_size: Option<u64>) -> bool {
+    if archive_partial_sidecar_exists(destination, ".part")
+        || archive_partial_sidecar_exists(destination, ".parts.json")
+    {
+        return true;
+    }
+    safe_regular_file_len(destination)
+        .is_some_and(|len| len > 0 && expected_size.is_none_or(|expected| len != expected))
+}
+
+fn record_mega_fallback(spec: &RuntimePatchSpec, error: &crate::mega_download::MegaDownloadError) {
+    let message = error.message.replace(['\r', '\n'], " ");
+    crate::launcher_log::record_process(
+        "WARN",
+        "patch.mega_fallback",
+        &[
+            ("catalog_id", spec.catalog_id.as_str()),
+            ("version", spec.version.as_str()),
+            ("error.code", error.code),
+            ("error.message", message.as_str()),
+        ],
+    );
+}
+
+fn cleanup_failed_mega_temporary(spec: &RuntimePatchSpec, destination: &Path) {
+    if let Err(error) = crate::mega_download::cleanup_patch_temporary(destination) {
+        let message = error.message.replace(['\r', '\n'], " ");
+        crate::launcher_log::record_process(
+            "WARN",
+            "patch.mega_temp_cleanup_failed",
+            &[
+                ("catalog_id", spec.catalog_id.as_str()),
+                ("version", spec.version.as_str()),
+                ("error.code", error.code),
+                ("error.message", message.as_str()),
+            ],
+        );
+    }
+}
+
+async fn acquire_patch_archive(
+    spec: &RuntimePatchSpec,
+    destination: &Path,
+    job: Option<&JobHandle>,
+    cancel: Option<&CancelFlag>,
+) -> Result<AcquiredPatchArchive, PrepareError> {
+    acquire_patch_archive_impl(spec, destination, job, cancel, None).await
+}
+
+async fn acquire_patch_archive_impl(
+    spec: &RuntimePatchSpec,
+    destination: &Path,
+    job: Option<&JobHandle>,
+    cancel: Option<&CancelFlag>,
+    mega_api_override: Option<&str>,
+) -> Result<AcquiredPatchArchive, PrepareError> {
+    ensure_not_cancelled(cancel)?;
+    let progress_message = format!("Downloading the {} update patch", spec.version);
+    if !complete_patch_is_cached(destination, spec.archive_size_bytes)
+        && !paused_archive_transfer_exists(destination, spec.archive_size_bytes)
+        && let Some(mega_url) = spec.mega_url.as_deref()
+    {
+        if let Some(handle) = job {
+            handle.update(
+                "acquiring_patch",
+                progress_message.clone(),
+                Some(0),
+                spec.archive_size_bytes,
+            );
+        }
+        let mega_result = if let Some(api_url) = mega_api_override {
+            crate::mega_download::download_patch_archive_from_api(
+                mega_url,
+                api_url,
+                destination,
+                spec.archive_size_bytes,
+                cancel,
+                |done, total| {
+                    if let Some(handle) = job {
+                        handle.update(
+                            "acquiring_patch",
+                            progress_message.clone(),
+                            Some(done),
+                            Some(total),
+                        );
+                    }
+                },
+            )
+            .await
+        } else {
+            crate::mega_download::download_patch_archive(
+                mega_url,
+                destination,
+                spec.archive_size_bytes,
+                cancel,
+                |done, total| {
+                    if let Some(handle) = job {
+                        handle.update(
+                            "acquiring_patch",
+                            progress_message.clone(),
+                            Some(done),
+                            Some(total),
+                        );
+                    }
+                },
+            )
+            .await
+        };
+        match mega_result {
+            Ok(summary) => {
+                if cancel.is_some_and(CancelFlag::is_requested) {
+                    return Err(PrepareError::new(
+                        "prepare_cancelled",
+                        "Preparation was cancelled.",
+                        true,
+                    ));
+                }
+                return Ok(AcquiredPatchArchive {
+                    bytes: summary.bytes,
+                    sha256: summary.sha256,
+                });
+            }
+            Err(error) if error.is_cancelled() || cancel.is_some_and(CancelFlag::is_requested) => {
+                cleanup_failed_mega_temporary(spec, destination);
+                return Err(PrepareError::new(
+                    "prepare_cancelled",
+                    "Preparation was cancelled.",
+                    true,
+                ));
+            }
+            Err(error) => {
+                cleanup_failed_mega_temporary(spec, destination);
+                record_mega_fallback(spec, &error);
+                if let Some(handle) = job {
+                    handle.update(
+                        "acquiring_patch",
+                        "Switching to archive mirror for patch download",
+                        None,
+                        spec.archive_size_bytes,
+                    );
+                }
+            }
+        }
+    }
+    let artifact = download(
+        &DownloadRequest {
+            url: spec.archive_url.clone(),
+            destination: destination.to_path_buf(),
+            expected_size: spec.archive_size_bytes,
+            expected_sha256: None,
+        },
+        cancel,
+        |progress| {
+            if let Some(handle) = job {
+                handle.update(
+                    "acquiring_patch",
+                    progress_message.clone(),
+                    Some(progress.bytes_done),
+                    progress.bytes_total,
+                );
+            }
+        },
+    )
+    .await
+    .map_err(|error| {
+        if error.is_cancelled() {
+            PrepareError::new("prepare_cancelled", "Preparation was cancelled.", true)
+        } else {
+            PrepareError::new(error.code, error.message, error.retryable)
+        }
+    })?;
+    Ok(AcquiredPatchArchive {
+        bytes: artifact.bytes,
+        sha256: artifact.sha256,
+    })
+}
+
 /// Prepare one catalog-derived update patch and write its verified cache plan.
 pub async fn prepare_generic_directory(
     root: &Path,
@@ -1309,33 +1511,8 @@ pub async fn prepare_generic_directory(
                         spec.archive_size_bytes,
                     );
                 }
-                let artifact = download(
-                    &DownloadRequest {
-                        url: spec.archive_url.clone(),
-                        destination: destination.clone(),
-                        expected_size: spec.archive_size_bytes,
-                        expected_sha256: None,
-                    },
-                    cancel.as_ref(),
-                    |progress| {
-                        if let Some(handle) = job {
-                            handle.update(
-                                "acquiring_patch",
-                                format!("Downloading the {} update patch", spec.version),
-                                Some(progress.bytes_done),
-                                progress.bytes_total,
-                            );
-                        }
-                    },
-                )
-                .await
-                .map_err(|error| {
-                    if error.is_cancelled() {
-                        PrepareError::new("prepare_cancelled", "Preparation was cancelled.", true)
-                    } else {
-                        PrepareError::new(error.code, error.message, error.retryable)
-                    }
-                })?;
+                let artifact =
+                    acquire_patch_archive(&spec, &destination, job, cancel.as_ref()).await?;
                 Ok::<_, PrepareError>((artifact, destination, bootstrapper))
             },
         )
@@ -1669,9 +1846,10 @@ pub async fn prepare_steam_release(
 mod tests {
     use super::{
         DerivedExecutablePins, InstallPlan, PayloadExtractor, PreparedWimCleanupGuard,
-        RuntimePatchSpec, UpdatePatchPlanInput, acquire_base_then_patch, build_steam_plan,
-        build_update_patch_plan, cache_path, prepare_error_from_mango, prepare_generic_directory,
-        prepare_patch_required_bytes, prepare_patch_space_error, write_install_plan,
+        RuntimePatchSpec, UpdatePatchPlanInput, acquire_base_then_patch,
+        acquire_patch_archive_impl, build_steam_plan, build_update_patch_plan, cache_path,
+        prepare_error_from_mango, prepare_generic_directory, prepare_patch_required_bytes,
+        prepare_patch_space_error, write_install_plan,
     };
     use crate::cancel::CancelFlag;
     use crate::catalog_identity::catalog_storage_id;
@@ -1683,10 +1861,21 @@ mod tests {
     use crate::jobs::JobManager;
     use crate::mango_service::MangoError;
     use crate::toolchain::load_toolchain_policy;
+    use aes::Aes128;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ctr::Ctr128BE;
+    use ctr::cipher::{KeyIvInit, StreamCipher};
     use openwf_core::catalog::{CatalogEntry, CatalogKind, VersionRelation};
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     #[test]
@@ -2092,6 +2281,7 @@ mod tests {
             base_manifest_id: "9876543210987654321".to_owned(),
             depot_id: "230411".to_owned(),
             archive_url: "https://example.invalid/synthetic.7z".to_owned(),
+            mega_url: None,
             archive_file_name: "synthetic.7z".to_owned(),
             archive_size_bytes: Some(4096),
             torrent_info_hash: "0".repeat(40),
@@ -2494,5 +2684,691 @@ mod tests {
         assert_eq!(prepared.sha256, seed_sha);
         assert_eq!(prepared.size_bytes, seed_bytes.len() as u64);
         assert_eq!(std::fs::read(&cached).unwrap(), seed_bytes);
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn request_target(request: &str) -> &str {
+        request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default()
+    }
+
+    fn request_host(request: &str) -> String {
+        request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("host")
+                    .then(|| value.trim().to_owned())
+            })
+            .expect("loopback request carries Host header")
+    }
+
+    fn requested_range(request: &str) -> Option<(u64, u64)> {
+        request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.eq_ignore_ascii_case("range") {
+                return None;
+            }
+            let range = value.trim().strip_prefix("bytes=")?;
+            let (start, end) = range.split_once('-')?;
+            Some((start.parse().ok()?, end.parse().ok()?))
+        })
+    }
+
+    fn read_loopback_request(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let header_end = loop {
+            let count = stream.read(&mut buffer).unwrap_or(0);
+            if count == 0 {
+                return String::new();
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let count = stream.read(&mut buffer).unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn respond_loopback(
+        stream: &mut TcpStream,
+        status: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) {
+        let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    struct PatchLoopbackServer {
+        base_url: String,
+        stop: Arc<AtomicBool>,
+        accept: Option<JoinHandle<()>>,
+        connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    }
+
+    impl Drop for PatchLoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(accept) = self.accept.take() {
+                let _ = accept.join();
+            }
+            let handles: Vec<_> = {
+                let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *connections)
+            };
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_patch_loopback<F>(handler: F) -> PatchLoopbackServer
+    where
+        F: Fn(TcpStream, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind patch test server");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("patch test address");
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<dyn Fn(TcpStream, String) + Send + Sync> = Arc::new(handler);
+        let accept_stop = Arc::clone(&stop);
+        let accept_connections = Arc::clone(&connections);
+        let accept = thread::spawn(move || {
+            while !accept_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let handler = Arc::clone(&handler);
+                        let connections = Arc::clone(&accept_connections);
+                        let connection = thread::spawn(move || {
+                            let mut stream = stream;
+                            let _ = stream.set_nonblocking(false);
+                            let request = read_loopback_request(&mut stream);
+                            if !request.is_empty() {
+                                handler(stream, request);
+                            }
+                        });
+                        connections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(connection);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        PatchLoopbackServer {
+            base_url: format!("http://{address}"),
+            stop,
+            accept: Some(accept),
+            connections,
+        }
+    }
+
+    fn serve_archive(body: Arc<Vec<u8>>, requests: Arc<Mutex<Vec<String>>>) -> PatchLoopbackServer {
+        let total = body.len() as u64;
+        serve_patch_loopback(move |mut stream, request| {
+            requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request.clone());
+            if request.starts_with("HEAD ") {
+                respond_loopback(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Accept-Ranges", "bytes".to_owned()),
+                        ("Content-Length", total.to_string()),
+                    ],
+                    &[],
+                );
+                return;
+            }
+            if let Some((start, end)) = requested_range(&request) {
+                if end >= total {
+                    respond_loopback(&mut stream, "416 Range Not Satisfiable", &[], &[]);
+                    return;
+                }
+                let slice = &body[start as usize..=end as usize];
+                respond_loopback(
+                    &mut stream,
+                    "206 Partial Content",
+                    &[
+                        ("Accept-Ranges", "bytes".to_owned()),
+                        ("Content-Length", slice.len().to_string()),
+                        ("Content-Range", format!("bytes {start}-{end}/{total}")),
+                    ],
+                    slice,
+                );
+            } else {
+                respond_loopback(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Accept-Ranges", "bytes".to_owned()),
+                        ("Content-Length", body.len().to_string()),
+                    ],
+                    &body,
+                );
+            }
+        })
+    }
+
+    fn mega_fixture(plaintext: &[u8]) -> (String, Vec<u8>) {
+        let key: [u8; 32] =
+            std::array::from_fn(|index| (index as u8).wrapping_mul(13).wrapping_add(7));
+        let encoded = URL_SAFE_NO_PAD.encode(key);
+        let mega_url = format!("https://mega.nz/file/1gAFzTaI#{encoded}");
+        let link = crate::mega_download::MegaFileLink::parse(&mega_url)
+            .expect("synthetic Mega fixture link parses");
+        let mut cipher = Ctr128BE::<Aes128>::new((&link.key).into(), (&link.iv).into());
+        let mut ciphertext = plaintext.to_vec();
+        cipher.apply_keystream(&mut ciphertext);
+        (mega_url, ciphertext)
+    }
+
+    fn mega_api_body(request: &str, total: u64) -> String {
+        let download_url = format!("http://{}/mega/download", request_host(request));
+        format!(r#"[{{"g":"{download_url}","s":{total}}}]"#)
+    }
+
+    fn patch_spec(
+        mega_url: Option<String>,
+        archive_url: String,
+        archive_size_bytes: u64,
+    ) -> RuntimePatchSpec {
+        let mut spec = synthetic_update_patch_spec();
+        spec.mega_url = mega_url;
+        spec.archive_url = archive_url;
+        spec.archive_size_bytes = Some(archive_size_bytes);
+        spec
+    }
+
+    fn patch_destination(root: &Path) -> PathBuf {
+        let destination = root
+            .join("Launcher")
+            .join("cache")
+            .join("patches")
+            .join("synthetic.7z");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        destination
+    }
+
+    #[tokio::test]
+    async fn mega_first_patch_download_succeeds_without_archive_fallback() {
+        let plaintext = b"mega-first synthetic update patch".repeat(600);
+        let total = plaintext.len() as u64;
+        let (mega_url, ciphertext) = mega_fixture(&plaintext);
+        let ciphertext = Arc::new(ciphertext);
+        let archive_requests = Arc::new(Mutex::new(Vec::new()));
+        let archive = serve_archive(
+            Arc::new(b"archive fallback must not be used".to_vec()),
+            Arc::clone(&archive_requests),
+        );
+        let mega_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&mega_requests);
+        let server_ciphertext = Arc::clone(&ciphertext);
+        let mega = serve_patch_loopback(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(target.clone());
+            if target == "/cs" {
+                let body = mega_api_body(&request, total);
+                respond_loopback(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+            } else {
+                assert_eq!(target, "/mega/download");
+                respond_loopback(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Length", server_ciphertext.len().to_string())],
+                    &server_ciphertext,
+                );
+            }
+        });
+        let api_url = format!("{}/cs", mega.base_url);
+        let root = tempdir().unwrap();
+        let destination = patch_destination(root.path());
+        let spec = patch_spec(
+            Some(mega_url),
+            format!("{}/archive.7z", archive.base_url),
+            total,
+        );
+        let manager = JobManager::new();
+        let job = manager.create_for_catalog("prepare", "45.0.0", "patch:45.0.0");
+        let artifact =
+            acquire_patch_archive_impl(&spec, &destination, Some(&job), None, Some(&api_url))
+                .await
+                .expect("Mega-first acquisition succeeds");
+        let view = job.view();
+        job.finish_interrupted();
+        drop(mega);
+        drop(archive);
+        assert_eq!(artifact.bytes, total);
+        assert_eq!(artifact.sha256, sha256_hex(&plaintext));
+        assert_eq!(fs::read(&destination).unwrap(), plaintext);
+        assert!(
+            archive_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "the archive fallback URL must not be contacted when Mega succeeds"
+        );
+        assert!(
+            mega_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|target| target == "/cs")
+        );
+        assert!(
+            !destination
+                .with_file_name("synthetic.7z.mega.part")
+                .exists()
+        );
+        assert_eq!(view.bytes_done, Some(total));
+        assert_eq!(view.bytes_total, Some(total));
+        assert_eq!(view.phase, "acquiring_patch");
+    }
+
+    #[tokio::test]
+    async fn complete_cached_patch_is_reused_without_contacting_mega_or_archive() {
+        let plaintext = b"already complete cached update patch".repeat(200);
+        let total = plaintext.len() as u64;
+        let (mega_url, _) = mega_fixture(&plaintext);
+        let archive_requests = Arc::new(Mutex::new(Vec::new()));
+        let archive = serve_archive(
+            Arc::new(b"fallback content must not be downloaded".to_vec()),
+            Arc::clone(&archive_requests),
+        );
+        let mega_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&mega_requests);
+        let mega = serve_patch_loopback(move |mut stream, request| {
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request_target(&request).to_owned());
+            respond_loopback(&mut stream, "500 Must Not Be Called", &[], &[]);
+        });
+        let api_url = format!("{}/cs", mega.base_url);
+        let root = tempdir().unwrap();
+        let destination = patch_destination(root.path());
+        fs::write(&destination, &plaintext).unwrap();
+        let spec = patch_spec(
+            Some(mega_url),
+            format!("{}/archive.7z", archive.base_url),
+            total,
+        );
+        let artifact = acquire_patch_archive_impl(&spec, &destination, None, None, Some(&api_url))
+            .await
+            .expect("complete cached patch must be reused");
+        drop(mega);
+        drop(archive);
+        assert_eq!(artifact.bytes, total);
+        assert_eq!(artifact.sha256, sha256_hex(&plaintext));
+        assert_eq!(fs::read(&destination).unwrap(), plaintext);
+        assert!(
+            mega_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "complete cached patch must not contact Mega"
+        );
+        assert!(
+            archive_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "complete cached patch must not contact archive.org"
+        );
+    }
+
+    #[tokio::test]
+    async fn mega_509_falls_back_to_archive_downloader_and_succeeds() {
+        let plaintext = b"archive fallback after Mega HTTP 509".repeat(500);
+        let total = plaintext.len() as u64;
+        let (mega_url, _) = mega_fixture(&plaintext);
+        let archive_requests = Arc::new(Mutex::new(Vec::new()));
+        let archive = serve_archive(Arc::new(plaintext.clone()), Arc::clone(&archive_requests));
+        let mega_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&mega_requests);
+        let mega = serve_patch_loopback(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(target.clone());
+            if target == "/cs" {
+                let body = mega_api_body(&request, total);
+                respond_loopback(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+            } else {
+                respond_loopback(&mut stream, "509 Bandwidth Limit Exceeded", &[], &[]);
+            }
+        });
+        let api_url = format!("{}/cs", mega.base_url);
+        let root = tempdir().unwrap();
+        let destination = patch_destination(root.path());
+        let spec = patch_spec(
+            Some(mega_url),
+            format!("{}/archive.7z", archive.base_url),
+            total,
+        );
+        let artifact = acquire_patch_archive_impl(&spec, &destination, None, None, Some(&api_url))
+            .await
+            .expect("Mega 509 must seamlessly fall back to the archive downloader");
+        drop(mega);
+        drop(archive);
+        assert_eq!(artifact.bytes, total);
+        assert_eq!(artifact.sha256, sha256_hex(&plaintext));
+        assert_eq!(fs::read(&destination).unwrap(), plaintext);
+        assert!(
+            !destination
+                .with_file_name("synthetic.7z.mega.part")
+                .exists()
+        );
+        assert!(
+            mega_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|target| target.starts_with("/mega/download"))
+        );
+        assert!(
+            archive_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|request| request.starts_with("GET /archive.7z"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mega_api_error_falls_back_to_archive_downloader_and_succeeds() {
+        let plaintext = b"archive fallback after Mega API rejection".repeat(400);
+        let total = plaintext.len() as u64;
+        let (mega_url, _) = mega_fixture(&plaintext);
+        let archive_requests = Arc::new(Mutex::new(Vec::new()));
+        let archive = serve_archive(Arc::new(plaintext.clone()), Arc::clone(&archive_requests));
+        let mega_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&mega_requests);
+        let mega = serve_patch_loopback(move |mut stream, request| {
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request_target(&request).to_owned());
+            respond_loopback(
+                &mut stream,
+                "200 OK",
+                &[("Content-Type", "application/json".to_owned())],
+                b"[-3]",
+            );
+        });
+        let api_url = format!("{}/cs", mega.base_url);
+        let root = tempdir().unwrap();
+        let destination = patch_destination(root.path());
+        let spec = patch_spec(
+            Some(mega_url),
+            format!("{}/archive.7z", archive.base_url),
+            total,
+        );
+        let artifact = acquire_patch_archive_impl(&spec, &destination, None, None, Some(&api_url))
+            .await
+            .expect("Mega API error must seamlessly fall back to archive.org");
+        drop(mega);
+        drop(archive);
+        assert_eq!(artifact.sha256, sha256_hex(&plaintext));
+        assert_eq!(artifact.bytes, total);
+        assert_eq!(fs::read(&destination).unwrap(), plaintext);
+        assert!(
+            mega_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|target| target == "/cs")
+        );
+        assert!(
+            archive_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|request| request.starts_with("GET /archive.7z"))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_mega_returns_prepare_cancelled_without_fallback() {
+        let plaintext = b"cancelled Mega patch bytes".repeat(4_000);
+        let total = plaintext.len() as u64;
+        let (mega_url, ciphertext) = mega_fixture(&plaintext);
+        let ciphertext = Arc::new(ciphertext);
+        let archive_requests = Arc::new(Mutex::new(Vec::new()));
+        let archive = serve_archive(
+            Arc::new(b"archive fallback must not run".to_vec()),
+            Arc::clone(&archive_requests),
+        );
+        let started = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let server_ciphertext = Arc::clone(&ciphertext);
+        let server_started = Arc::clone(&started);
+        let server_gate = Arc::clone(&gate);
+        let mega = serve_patch_loopback(move |mut stream, request| {
+            let target = request_target(&request).to_owned();
+            if target == "/cs" {
+                let body = mega_api_body(&request, total);
+                respond_loopback(
+                    &mut stream,
+                    "200 OK",
+                    &[("Content-Type", "application/json".to_owned())],
+                    body.as_bytes(),
+                );
+                return;
+            }
+            assert_eq!(target, "/mega/download");
+            let first_end = 4_096.min(server_ciphertext.len());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_ciphertext.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&server_ciphertext[..first_end]);
+            let _ = stream.flush();
+            server_started.store(true, Ordering::SeqCst);
+            let (lock, ready) = &*server_gate;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                let (next, timeout) = ready
+                    .wait_timeout(released, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                released = next;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            drop(released);
+            let _ = stream.write_all(&server_ciphertext[first_end..]);
+            let _ = stream.flush();
+        });
+        let api_url = format!("{}/cs", mega.base_url);
+        let root = tempdir().unwrap();
+        let destination = patch_destination(root.path());
+        let spec = patch_spec(
+            Some(mega_url),
+            format!("{}/archive.7z", archive.base_url),
+            total,
+        );
+        let cancel = CancelFlag::new();
+        let trigger_cancel = cancel.clone();
+        let trigger_started = Arc::clone(&started);
+        let trigger = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !trigger_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            trigger_cancel.request();
+        });
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            acquire_patch_archive_impl(&spec, &destination, None, Some(&cancel), Some(&api_url)),
+        )
+        .await
+        .expect("cancelled Mega attempt must return promptly")
+        .expect_err("cancelled Mega attempt must not fall back");
+        trigger.join().unwrap();
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            ready.notify_all();
+        }
+        drop(mega);
+        drop(archive);
+        assert!(started.load(Ordering::SeqCst));
+        assert_eq!(error.code, "prepare_cancelled");
+        assert!(!destination.exists());
+        assert!(
+            !destination
+                .with_file_name("synthetic.7z.mega.part")
+                .exists()
+        );
+        assert!(
+            archive_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "cancelling Mega must not start the archive fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn paused_archive_part_skips_mega_and_resumes_remaining_ranges() {
+        let chunk = 4 * 1024 * 1024_u64;
+        let total = chunk * 4 + 1_024;
+        let body: Vec<u8> = (0..total)
+            .map(|index| ((index.wrapping_mul(17).wrapping_add(3)) % 241) as u8)
+            .collect();
+        let body = Arc::new(body);
+        let expected_sha = sha256_hex(&body);
+        let archive_requests = Arc::new(Mutex::new(Vec::new()));
+        let archive = serve_archive(Arc::clone(&body), Arc::clone(&archive_requests));
+        let root = tempdir().unwrap();
+        let destination = patch_destination(root.path());
+        let archive_url = format!("{}/archive.7z", archive.base_url);
+        let part_path = destination.with_file_name("synthetic.7z.part");
+        let checkpoint_path = destination.with_file_name("synthetic.7z.parts.json");
+        let completed_chunks = 2_u64;
+        let completed_bytes = chunk * completed_chunks;
+        let mut partial = vec![0_u8; total as usize];
+        partial[..completed_bytes as usize].copy_from_slice(&body[..completed_bytes as usize]);
+        fs::write(&part_path, &partial).unwrap();
+        let checkpoint = serde_json::json!({
+            "schemaVersion": 1,
+            "sourceUrl": archive_url,
+            "totalBytes": total,
+            "chunkSize": chunk,
+            "completedRanges": [{
+                "start": 0,
+                "end": completed_bytes - 1,
+            }],
+        });
+        fs::write(&checkpoint_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+
+        let mega_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&mega_requests);
+        let (mega_url, _) = mega_fixture(&[0_u8; 32]);
+        let mega = serve_patch_loopback(move |mut stream, request| {
+            server_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request_target(&request).to_owned());
+            respond_loopback(&mut stream, "500 Mega Must Be Skipped", &[], &[]);
+        });
+        let api_url = format!("{}/cs", mega.base_url);
+        let spec = patch_spec(Some(mega_url), archive_url, total);
+        let artifact = acquire_patch_archive_impl(&spec, &destination, None, None, Some(&api_url))
+            .await
+            .expect("paused archive.org transfer must resume directly");
+        drop(mega);
+        drop(archive);
+        assert_eq!(artifact.bytes, total);
+        assert_eq!(artifact.sha256, expected_sha);
+        assert_eq!(fs::read(&destination).unwrap(), *body);
+        assert!(!part_path.exists());
+        assert!(!checkpoint_path.exists());
+        assert!(
+            mega_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "an existing archive.org partial must skip Mega entirely"
+        );
+        let mut requested = Vec::new();
+        for request in archive_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if request.starts_with("GET ")
+                && let Some(range) = requested_range(request)
+            {
+                requested.push(range);
+            }
+        }
+        requested.sort_unstable();
+        assert_eq!(
+            requested,
+            vec![
+                (chunk * 2, chunk * 3 - 1),
+                (chunk * 3, chunk * 4 - 1),
+                (chunk * 4, total - 1),
+            ],
+            "archive.org resumed only the chunks not covered by the checkpoint"
+        );
     }
 }

@@ -162,7 +162,7 @@ fn io_error(message: impl Into<String>) -> DownloadError {
     DownloadError::new("download_io", message, false)
 }
 
-fn absolute_windows_path(path: &Path) -> bool {
+pub(crate) fn absolute_windows_path(path: &Path) -> bool {
     if path.to_str().is_none_or(|text| text.contains('\0')) {
         return false;
     }

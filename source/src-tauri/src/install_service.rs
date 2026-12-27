@@ -444,6 +444,7 @@ fn inspection_spec(request: &CachedBuildInstall, method: PatchMethod) -> Runtime
         base_manifest_id: String::new(),
         depot_id: String::new(),
         archive_url: String::new(),
+        mega_url: None,
         archive_file_name: request
             .patch_archive
             .as_ref()
