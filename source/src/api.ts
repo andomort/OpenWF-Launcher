@@ -731,6 +731,11 @@ export function stopSession(): Promise<SessionView> {
   return invoke<SessionView>("stop_session");
 }
 
+/** Stop only the game and keep the managed local SpaceNinjaServer running. */
+export function stopGameKeepServer(): Promise<SessionView> {
+  return invoke<SessionView>("stop_game_keep_server");
+}
+
 export type LocalWebUiTarget = "server" | "bootstrapper";
 
 /**
@@ -889,7 +894,11 @@ export function openMagnetLink(catalogId: string): Promise<void> {
 }
 
 /** Official destinations accepted by the native external-link allowlist. */
-export type ExternalLinkTarget = "openwfWebsite" | "openwfDiscord" | "githubRepo";
+export type ExternalLinkTarget =
+  | "openwfWebsite"
+  | "openwfDiscord"
+  | "githubRepo"
+  | "launcherGuide";
 
 /** Open one allowlisted official OpenWF or GitHub page in the default browser. */
 export function openExternalLink(target: ExternalLinkTarget): Promise<void> {

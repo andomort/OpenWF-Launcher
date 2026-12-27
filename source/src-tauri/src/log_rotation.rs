@@ -188,7 +188,20 @@ impl RotatingLog {
 }
 
 /// Continuously move a child process's stdout/stderr into one rotating log.
-pub async fn pump_reader_to_log<R>(mut reader: R, log: Arc<Mutex<RotatingLog>>) -> io::Result<()>
+pub async fn pump_reader_to_log<R>(reader: R, log: Arc<Mutex<RotatingLog>>) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    pump_reader_to_logs(reader, vec![log]).await
+}
+
+/// Continuously move a child process's stdout/stderr into one or more
+/// independent rotating logs. Every reader byte is retained and all logs keep
+/// receiving data even if one sink reports an error.
+pub async fn pump_reader_to_logs<R>(
+    mut reader: R,
+    logs: Vec<Arc<Mutex<RotatingLog>>>,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
 {
@@ -207,16 +220,18 @@ where
                 None => Ok(()),
             };
         }
-        let write_result = match log.lock() {
-            Ok(mut guard) => guard.write_bytes(&buffer[..count]),
-            Err(_) => Err(io::Error::other("log rotation lock was poisoned")),
-        };
-        if let Err(error) = write_result
-            && first_error.is_none()
-        {
-            first_error = Some(error);
-            // Never stop reading the child's pipe early: the child must be
-            // able to finish writing stderr (including ENOSPC diagnostics).
+        for log in &logs {
+            let write_result = match log.lock() {
+                Ok(mut guard) => guard.write_bytes(&buffer[..count]),
+                Err(_) => Err(io::Error::other("log rotation lock was poisoned")),
+            };
+            if let Err(error) = write_result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+                // Never stop reading the child's pipe early: the child must be
+                // able to finish writing stderr (including ENOSPC diagnostics).
+            }
         }
     }
 }
@@ -237,7 +252,7 @@ pub async fn wait_for_pump(task: tokio::task::JoinHandle<io::Result<()>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RotatingLog, pump_reader_to_log};
+    use super::{RotatingLog, pump_reader_to_log, pump_reader_to_logs};
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -342,5 +357,33 @@ mod tests {
             .await
             .expect("writer must reach EOF without EPIPE")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_fans_out_every_write_to_all_logs() {
+        let root = tempdir().unwrap();
+        let combined_path = root.path().join("server.log");
+        let stdout_path = root.path().join("sns-service.stdout.log");
+        let logs = vec![
+            Arc::new(Mutex::new(RotatingLog::open(&combined_path).unwrap())),
+            Arc::new(Mutex::new(RotatingLog::open(&stdout_path).unwrap())),
+        ];
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let pump = tokio::spawn(pump_reader_to_logs(reader, logs));
+        writer.write_all(b"server stdout line\n").await.unwrap();
+        writer.shutdown().await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("pump must finish")
+            .expect("pump task");
+        result.expect("writes succeed");
+        assert_eq!(
+            fs::read_to_string(&combined_path).unwrap(),
+            "server stdout line\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&stdout_path).unwrap(),
+            "server stdout line\n"
+        );
     }
 }

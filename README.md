@@ -39,24 +39,24 @@ OpenWF can host a SpaceNinjaServer on your PC for friends on the same network or
 
 ### Host
 
-1. Open **Config → Server**, scroll to **Multiplayer / Hosting**, and turn on **Allow LAN / VPN connections**. Enter your LAN, Radmin VPN, or Tailscale IP in **Host address (myAddress)** and click **Save**. A leading `http://` or `https://` is removed automatically. The bind address takes effect the next time SpaceNinjaServer starts.
+1. Open **Config → Multiplayer**, find **Host a server**, and turn on **Allow network connections**. Enter your LAN, Radmin VPN, Tailscale, or other multiplayer VPN address in **Host address (myAddress)** and click **Save host settings**. The bind address takes effect the next time SpaceNinjaServer starts.
 2. Open **Config → Services & NRS** and choose **e-nrs** or **o-nrs** for your build's version range. Optionally enable the Chat and Hub servers if you want features that use them. Click **Save**.
-3. Open **Settings → Diagnostics**, find **Windows Firewall (Node.js)**, and click **Check firewall**. If Private or Public is not allowed, click **Allow Node.js (Private & Public)** and approve the Windows administrator prompt.
-4. Open **Play** and click **Start server only** to keep SpaceNinjaServer running without launching Warframe. The standalone server card has the **Server WebUI** button, and **Config → Server** shows the address friends should use.
+3. Still in **Config → Multiplayer**, use **Windows Firewall (Node.js)** under **Host a server** and click **Check firewall**. If Private or Public is not allowed, click **Allow Node.js in Windows Firewall** and approve the Windows administrator prompt.
+4. Open **Play** and click **Start server only** to keep SpaceNinjaServer running without launching Warframe. The standalone server card has the **Server WebUI** button, and **Config → Multiplayer** shows the address friends should use.
 
-You can also leave the standalone server stopped and simply click **Play** on your own build. That starts the same hosted server together with your game, and friends can join while both are running. Stop the standalone server before playing from this PC.
+You can also leave the standalone server stopped and simply click **Play** on your own build. That starts the same hosted server together with your game, and friends can join while both are running. You can also click **Play** while the standalone server is already running to attach your game to it; **Stop game (keep server)** returns to standalone server mode without stopping SpaceNinjaServer.
 
 ### Friend
 
 1. Install the same Warframe version as the host from **Versions**.
-2. Open **Settings → General & Runtime** and turn off **Auto-start local SpaceNinjaServer**.
-3. Open **Config → Client (Per-Build)**, select the build, and under **External server** enter the host's address in **Server address (server_host)**. Enter the host's HTTP and HTTPS ports as well if they are not 80 and 443. Click **Save**.
+2. Open **Config → Multiplayer**, find **Join a friend's server**, and turn off **Auto-start local SpaceNinjaServer** (this is shared with **Config → Server**).
+3. Still in **Join a friend's server**, select the build and enter the host's address in **Server address (server_host)**. Enter the host's HTTP and HTTPS ports as well if they are not 80 and 443. Click **Save join settings**.
 4. Open **Play** and click **Play** on that build. The launcher starts your game and connects directly to the host instead of starting a local server.
 
 ### Connection Notes
 
-- Keep SpaceNinjaServer running on the host and stay on the same LAN or VPN. Share the host address shown in **Config → Server** (for example `26.x.x.x`).
-- If friends cannot connect, confirm they use the same Warframe build and the exact host address and ports. Check that your VPN or LAN allows peer traffic, and recheck **Settings → Diagnostics → Windows Firewall (Node.js)**. Allowed Private and Public status means Windows Firewall permits inbound connections for that Node.js copy.
+- Keep SpaceNinjaServer running on the host and stay on the same LAN or VPN. Share the host address shown in **Config → Multiplayer** (for example `26.x.x.x`).
+- If friends cannot connect, confirm they use the same Warframe build and the exact host address and ports. Check that your VPN or LAN allows peer traffic, and recheck **Config → Multiplayer → Host a server → Windows Firewall (Node.js)**. Allowed Private and Public status means Windows Firewall permits inbound connections for that Node.js copy.
 - Windows may also show its own firewall prompt the first time Node.js binds a network interface. Allow it on Private networks and, if your VPN is classified as Public, on Public networks too.
 - If you change the HTTP or HTTPS ports in **Config → Server**, restart SpaceNinjaServer so it uses the new ports, then update the friend's HTTP and HTTPS ports to match.
 
@@ -71,7 +71,7 @@ No Node.js, Rust, MongoDB, or other developer tools are needed to use the launch
 ## Common Windows Popups & Troubleshooting
 
 - **Windows SmartScreen ("Windows protected your PC"):** Because this is an unofficial project without a paid code-signing certificate, Windows will warn you on first run. Click **More info → Run anyway**.
-- **Windows Firewall:** Windows may prompt once for `node.exe` when starting the local SpaceNinjaServer. Allow it on private networks if you want LAN access, or use **Settings → Diagnostics → Windows Firewall (Node.js)** to check status and allow Node.js. Decline if you only play locally on this PC.
+- **Windows Firewall:** Windows may prompt once for `node.exe` when starting the local SpaceNinjaServer. Allow it on private networks if you want LAN access, or use **Config → Multiplayer → Host a server → Windows Firewall (Node.js)** to check status and allow Node.js. Decline if you only play locally on this PC.
 - **Windows Defender / Antivirus:** Antivirus software occasionally flags OpenWF's Bootstrapper DLL (`dwmapi.dll`) or patching tools as false positives. If a build stops launching, run **Play → Manage → Quick repair**.
 - **Missing WebView2 Runtime:** If startup says WebView2 is missing, install the official Microsoft Edge WebView2 Runtime (x64) and reopen the launcher.
 - **Reporting a bug:** Open **Settings → Diagnostics**, click **Save support report (.txt)**, and attach it to a GitHub Issue.

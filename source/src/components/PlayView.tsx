@@ -40,6 +40,7 @@ import {
   startServerOnly,
   startInstall,
   startPrepare,
+  stopGameKeepServer,
   stopSession,
   switchToFreeServerPorts,
   verifyInstalledFiles,
@@ -452,7 +453,8 @@ export function PlayView({
     setPendingDowngrade(null);
     setPortRetry(null);
     return runAction(`launch:${instanceId}`, async () => {
-      if (choice === null && autoStartServer) {
+      const attachesToLocalServer = session.running && session.session?.serverOnly === true;
+      if (choice === null && (autoStartServer || attachesToLocalServer)) {
         const compatibility = await getPlayerDataCompatibility(gameVersion);
         if (compatibility.relation === "downgrade") {
           setPendingDowngrade({ instanceId, compatibility });
@@ -548,10 +550,26 @@ export function PlayView({
 
   function stop() {
     const wasServerOnly = session.session?.serverOnly === true;
+    const hadGame = session.session?.gamePid != null && session.session?.serverManaged === true;
     return runAction("stop", async () => {
       await stopSession();
       setSession({ running: false, session: null });
-      if (wasServerOnly) setNotice("SpaceNinjaServer stopped.");
+      if (wasServerOnly) {
+        setNotice("SpaceNinjaServer stopped.");
+      } else if (hadGame) {
+        setNotice("Game and SpaceNinjaServer stopped.");
+      }
+      await reload();
+    });
+  }
+
+  function stopGameKeepLocalServer() {
+    setError(null);
+    setNotice(null);
+    return runAction("stop-game-keep-server", async () => {
+      const next = await stopGameKeepServer();
+      setSession({ running: true, session: next });
+      setNotice("Game stopped. SpaceNinjaServer is still running.");
       await reload();
     });
   }
@@ -1037,8 +1055,8 @@ export function PlayView({
             <div className="server-only-info">
               <h3>SpaceNinjaServer · Running (server only)</h3>
               <p>
-                Friends can connect using your host address. Stop the standalone server before
-                playing a game from this PC.
+                Friends can connect using your host address. You can still play an installed build
+                against this server from this PC.
               </p>
             </div>
             <div className="server-only-actions">
@@ -1124,9 +1142,7 @@ export function PlayView({
                 playTitle = "Finish setting up OpenWF first";
               } else if (!healthy) {
                 playTitle = "Verify or reinstall this build first";
-              } else if (standaloneServerRunning) {
-                playTitle = "Stop the standalone server first";
-              } else if (session.running) {
+              } else if (session.running && !standaloneServerRunning) {
                 playTitle = "Stop the current session first";
               } else if (working) {
                 playTitle = "Wait for the current operation to finish";
@@ -1135,7 +1151,7 @@ export function PlayView({
                 working ||
                 !healthy ||
                 !launchRuntimeReady ||
-                session.running ||
+                (session.running && !standaloneServerRunning) ||
                 liveGuardBlocked ||
                 liveGuardPending ||
                 installingPrerequisites ||
@@ -1163,10 +1179,7 @@ export function PlayView({
               } else if (!launchRuntimeReady) {
                 gameStateLabel = "Setup required";
                 gameStateClass = "is-attention";
-              } else if (standaloneServerRunning) {
-                gameStateLabel = "Server running";
-                gameStateClass = "is-muted";
-              } else if (session.running) {
+              } else if (session.running && !standaloneServerRunning) {
                 gameStateLabel = "Busy";
                 gameStateClass = "is-muted";
               } else {
@@ -1224,14 +1237,37 @@ export function PlayView({
                             {webUiBusy === "bootstrapper" ? "Opening…" : "Bootstrapper UI"}
                           </button>
                         ) : null}
-                        <button
-                          type="button"
-                          className="button danger-secondary"
-                          disabled={working || webUiBusy !== null}
-                          onClick={() => void stop()}
-                        >
-                          {busyId === "stop" ? "Stopping…" : "Stop"}
-                        </button>
+                        {!runningWithoutManagedServer ? (
+                          <>
+                            <button
+                              type="button"
+                              className="button secondary"
+                              disabled={working || webUiBusy !== null}
+                              onClick={() => void stopGameKeepLocalServer()}
+                            >
+                              {busyId === "stop-game-keep-server"
+                                ? "Stopping game…"
+                                : "Stop game (keep server)"}
+                            </button>
+                            <button
+                              type="button"
+                              className="button danger-secondary"
+                              disabled={working || webUiBusy !== null}
+                              onClick={() => void stop()}
+                            >
+                              {busyId === "stop" ? "Stopping…" : "Stop game & server"}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="button danger-secondary"
+                            disabled={working || webUiBusy !== null}
+                            onClick={() => void stop()}
+                          >
+                            {busyId === "stop" ? "Stopping…" : "Stop game"}
+                          </button>
+                        )}
                       </>
                     ) : (
                       playDisabled ? (

@@ -12,12 +12,15 @@ import {
   type ClientQuickSettings,
   type CommandError,
   type InstalledInstance,
+  type NodeFirewallStatus,
   type NrsMode,
   type OptionalServicesStatus,
   type ServerPortCheck,
   type ServerSettingsUpdate,
   type ServerSettingsView,
   type StrippedAssetsStatus,
+  allowNodeInFirewall,
+  checkNodeFirewallStatus,
   checkServerPorts,
   getClientSettings,
   getOptionalServicesStatus,
@@ -31,6 +34,8 @@ import {
   pauseJob,
   saveClientSettings,
   saveServerSettings,
+  setAutoStartServer as setAutoStartServerPreference,
+  setKeepServerConsole,
   startOptionalServiceInstall,
   startStrippedAssetsInstall,
   switchToFreeServerPorts,
@@ -60,7 +65,7 @@ type ClientForm = Omit<ClientQuickSettings, "fov_override" | "http_port" | "http
   http_port: string;
   https_port: string;
 };
-type ConfigSection = "server" | "services" | "client";
+type ConfigSection = "server" | "services" | "client" | "multiplayer";
 
 const GRAPHICS_DRIVERS = [
   { value: "dx11", label: "DirectX 11" },
@@ -283,6 +288,8 @@ export function ConfigView({
   const [stripped, setStripped] = useState<StrippedAssetsStatus | null>(null);
   const [ports, setPorts] = useState<ServerPortCheck | null>(null);
   const [autoStartServer, setAutoStartServer] = useState(true);
+  const [keepServerConsoleOpen, setKeepServerConsoleOpen] = useState(false);
+  const [preferenceBusy, setPreferenceBusy] = useState<"autoStart" | "console" | null>(null);
   const [serverAction, setServerAction] = useState<"save" | "check" | "switch" | null>(null);
   const [clientSaved, setClientSaved] = useState<ClientQuickSettings | null>(null);
   const [clientForm, setClientForm] = useState<ClientForm | null>(null);
@@ -295,6 +302,11 @@ export function ConfigView({
   const [startingJob, setStartingJob] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
+  const [firewall, setFirewall] = useState<NodeFirewallStatus | null>(null);
+  const [firewallBusy, setFirewallBusy] = useState<"check" | "allow" | null>(null);
+  const [firewallError, setFirewallError] = useState<CommandError | null>(null);
+  const [firewallNotice, setFirewallNotice] = useState<string | null>(null);
+  const firewallInFlightRef = useRef(false);
   const [configSection, setConfigSection] = useState<ConfigSection>("server");
   const serverFormRef = useRef<ServerForm | null>(null);
   const serverSavedRef = useRef<ServerSettingsView | null>(null);
@@ -373,6 +385,7 @@ export function ConfigView({
       setPorts(portStatus);
       setInstalled(games);
       setAutoStartServer(preferences.autoStartServer !== false);
+      setKeepServerConsoleOpen(preferences.keepServerConsoleOpen === true);
       setSelectedId((current) =>
         games.some((game) => game.id === current) ? current : (games[0]?.id ?? ""),
       );
@@ -480,6 +493,10 @@ export function ConfigView({
   const runtimeReady = services?.runtimeReady === true;
   const serverLocked = serverAction !== null || jobBusy || !runtimeReady;
   const portConflict = ports?.http.state === "occupied" || ports?.https.state === "occupied";
+  const firewallNeedsAttention =
+    firewall !== null &&
+    firewall.checked &&
+    (!firewall.privateAllowed || !firewall.publicAllowed || firewall.hasBlockRule);
 
   useEffect(() => {
     if (!active || !sessionActive) return;
@@ -503,6 +520,12 @@ export function ConfigView({
     };
   }, [active, sessionActive]);
 
+  useEffect(() => {
+    if (!active || configSection !== "multiplayer" || !runtimeReady || !serverForm) return;
+    if (serverForm.bindAddress === "127.0.0.1") return;
+    void checkFirewall();
+  }, [active, configSection, runtimeReady, serverForm?.bindAddress]);
+
   const conflictedLabel = ports
     ? [
         ports.http.state === "occupied" ? `HTTP port ${ports.http.port}` : null,
@@ -518,6 +541,91 @@ export function ConfigView({
 
   function patchClient(patch: Partial<ClientForm>) {
     setClientForm((current) => (current ? { ...current, ...patch } : current));
+  }
+
+  async function changeAutoStartServer(enabled: boolean) {
+    if (preferenceBusy) return;
+    setPreferenceBusy("autoStart");
+    setError(null);
+    setNotice(null);
+    try {
+      const saved = await setAutoStartServerPreference(enabled);
+      setAutoStartServer(saved.autoStartServer !== false);
+      setKeepServerConsoleOpen(saved.keepServerConsoleOpen === true);
+      setNotice(
+        enabled
+          ? "Auto-start local SpaceNinjaServer enabled."
+          : "Auto-start local SpaceNinjaServer disabled.",
+      );
+      onDataChanged();
+    } catch (caught) {
+      setError(normalizeError(caught));
+    } finally {
+      setPreferenceBusy(null);
+    }
+  }
+
+  async function changeKeepServerConsole(enabled: boolean) {
+    if (preferenceBusy) return;
+    setPreferenceBusy("console");
+    setError(null);
+    setNotice(null);
+    try {
+      const saved = await setKeepServerConsole(enabled);
+      setAutoStartServer(saved.autoStartServer !== false);
+      setKeepServerConsoleOpen(saved.keepServerConsoleOpen === true);
+      setNotice(
+        enabled ? "Show server console enabled." : "Show server console disabled.",
+      );
+      onDataChanged();
+    } catch (caught) {
+      setError(normalizeError(caught));
+    } finally {
+      setPreferenceBusy(null);
+    }
+  }
+
+  async function checkFirewall() {
+    if (firewallInFlightRef.current) return;
+    firewallInFlightRef.current = true;
+    setFirewallBusy("check");
+    setFirewallError(null);
+    setFirewallNotice(null);
+    try {
+      setFirewall(await checkNodeFirewallStatus());
+    } catch (caught) {
+      setFirewallError(normalizeError(caught));
+    } finally {
+      firewallInFlightRef.current = false;
+      setFirewallBusy(null);
+    }
+  }
+
+  async function allowFirewall() {
+    if (firewallInFlightRef.current) return;
+    firewallInFlightRef.current = true;
+    setFirewallBusy("allow");
+    setFirewallError(null);
+    setFirewallNotice(null);
+    try {
+      const status = await allowNodeInFirewall();
+      setFirewall(status);
+      setFirewallNotice(
+        status.checked && status.privateAllowed && status.publicAllowed && !status.hasBlockRule
+          ? "Windows Firewall now allows Node.js on Private and Public networks."
+          : "Windows Firewall was updated. Review the status below.",
+      );
+    } catch (caught) {
+      setFirewallError(normalizeError(caught));
+      try {
+        setFirewall(await checkNodeFirewallStatus());
+      } catch {
+        // Keep the last known status when Windows Firewall cannot be queried.
+      }
+    } finally {
+      firewallInFlightRef.current = false;
+      setFirewallBusy(null);
+    }
   }
 
   function addAdministrator() {
@@ -747,6 +855,7 @@ export function ConfigView({
             ["server", "Server"],
             ["services", "Services & NRS"],
             ["client", "Client (Per-Build)"],
+            ["multiplayer", "Multiplayer"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -809,6 +918,7 @@ export function ConfigView({
       ) : (
         <>
           {configSection === "server" ? (
+          <>
           <form
             id="config-panel-server"
             className="settings-section config-section config-panel"
@@ -823,8 +933,8 @@ export function ConfigView({
             </div>
             {!autoStartServer ? (
               <p className="muted config-server-autostart-note">
-                Auto-start local SpaceNinjaServer is turned off in Settings. These settings apply
-                only when launching with the bundled local server.
+                Auto-start local SpaceNinjaServer is off in Launcher server options below. These
+                settings apply only when launching with the bundled local server.
               </p>
             ) : null}
             <p>Account options and local ports for SpaceNinjaServer.</p>
@@ -873,75 +983,6 @@ export function ConfigView({
                   onChange={(event) => patchServer({ autoCreateAccount: event.target.checked })}
                 />
               </label>
-            </div>
-
-            <div className="config-subsection hosting-section">
-              <div className="config-subsection-heading">
-                <div>
-                  <h3>
-                    Multiplayer / Hosting
-                  </h3>
-                  <p>
-                    Let friends connect over your LAN or VPN. Bind address changes apply the next
-                    time SpaceNinjaServer starts.
-                  </p>
-                </div>
-              </div>
-              <label className="setting-row toggle-row">
-                <span>
-                  <strong>
-                    Allow LAN / VPN connections
-                  </strong>
-                  <span>
-                    {serverForm.bindAddress === "0.0.0.0"
-                      ? "SpaceNinjaServer listens on all network interfaces."
-                      : serverForm.bindAddress === "127.0.0.1"
-                        ? "Only this PC can connect to SpaceNinjaServer."
-                        : `Using custom bind address ${serverForm.bindAddress} from config.json. Toggling replaces it.`}
-                  </span>
-                </span>
-                <input
-                  type="checkbox"
-                  role="switch"
-                  checked={serverForm.bindAddress !== "127.0.0.1"}
-                  disabled={serverLocked}
-                  onChange={(event) =>
-                    patchServer({
-                      bindAddress: event.target.checked ? "0.0.0.0" : "127.0.0.1",
-                    })
-                  }
-                />
-              </label>
-              {serverForm.bindAddress !== "127.0.0.1" ? (
-                <div className="hosting-address">
-                  <div className="config-field">
-                    <label htmlFor="sns-my-address">
-                      Host address (myAddress)
-                    </label>
-                    <input
-                      id="sns-my-address"
-                      type="text"
-                      spellCheck={false}
-                      autoComplete="off"
-                      placeholder="e.g. 26.x.x.x (Radmin / Tailscale / LAN IP)"
-                      value={serverForm.myAddress}
-                      disabled={serverLocked}
-                      onChange={(event) => patchServer({ myAddress: event.target.value })}
-                    />
-                    <span className="config-help">
-                      Use your LAN, Radmin VPN, or Tailscale IP. A leading http:// or https:// is
-                      stripped automatically on save.
-                    </span>
-                  </div>
-                  <p className="hosting-note">
-                    Friends enter <code>{displayHostAddress(serverForm.myAddress)}</code> in
-                    Server address (browser test:{" "}
-                    <code>{`http://${displayHostAddress(serverForm.myAddress)}${serverForm.httpPort === "80" ? "" : `:${serverForm.httpPort}`}`}</code>). Make sure
-                    NRS is set under Services &amp; NRS and Node.js is allowed in Settings &gt;
-                    Diagnostics &gt; Windows Firewall.
-                  </p>
-                </div>
-              ) : null}
             </div>
 
             <div className="config-subsection admin-section">
@@ -1118,6 +1159,55 @@ export function ConfigView({
             </div>
 
           </form>
+          <section
+            id="config-panel-server-options"
+            className="settings-section config-section config-panel"
+            aria-labelledby="launcher-server-options-heading"
+          >
+            <div className="config-section-heading">
+              <h2 id="launcher-server-options-heading">Launcher server options</h2>
+            </div>
+            <p>Controls how the launcher starts the local SpaceNinjaServer.</p>
+            <div className="config-toggle-stack">
+              <label className="setting-row toggle-row">
+                <span>
+                  <strong>
+                    Auto-start local SpaceNinjaServer
+                  </strong>
+                  <span>
+                    Start the bundled local SpaceNinjaServer automatically when launching a game.
+                    Turn off if you run your own server or connect to another server.
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={autoStartServer}
+                  disabled={preferenceBusy !== null}
+                  onChange={(event) => void changeAutoStartServer(event.target.checked)}
+                />
+              </label>
+              <label className="setting-row toggle-row">
+                <span>
+                  <strong>
+                    Show server console
+                  </strong>
+                  <span>
+                    Opens a separate SpaceNinjaServer window for local launches. Standalone server
+                    mode always opens the console.
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={keepServerConsoleOpen}
+                  disabled={preferenceBusy !== null}
+                  onChange={(event) => void changeKeepServerConsole(event.target.checked)}
+                />
+              </label>
+            </div>
+          </section>
+          </>
           ) : null}
 
           {configSection === "services" ? (
@@ -1286,7 +1376,7 @@ export function ConfigView({
           </form>
           ) : null}
 
-          {configSection !== "client" ? (
+          {configSection === "server" || configSection === "services" ? (
             <div className="config-actions config-savebar">
               <button
                 type="submit"
@@ -1370,78 +1460,6 @@ export function ConfigView({
                     This build includes only: {restrictedBuildLabel}.
                   </p>
                 ) : null}
-
-                {!autoStartServer ? (
-                  <div className="config-subsection remote-server-section">
-                    <div className="config-subsection-heading">
-                      <div>
-                        <h3>External server</h3>
-                        <p>
-                          This build connects to a remote server because Auto-start local
-                          SpaceNinjaServer is off in Settings.
-                        </p>
-                      </div>
-                    </div>
-                    {clientLoadedId === selectedId && clientForm && clientSaved ? (
-                      <div className="config-field-grid remote-server-fields">
-                        <div className="config-field">
-                          <label htmlFor="bootstrapper-server-host">
-                            Server address (server_host)
-                          </label>
-                          <input
-                            id="bootstrapper-server-host"
-                            type="text"
-                            spellCheck={false}
-                            autoComplete="off"
-                            placeholder="e.g. 26.x.x.x or 127.0.0.1"
-                            value={clientForm.server_host}
-                            disabled={clientBusy}
-                            onChange={(event) => patchClient({ server_host: event.target.value })}
-                          />
-                          <span className="config-help">
-                            Enter the host&apos;s IP or host name. http:// or https:// is stripped
-                            automatically.
-                          </span>
-                        </div>
-                        <div className="config-field">
-                          <label htmlFor="bootstrapper-http-port">
-                            HTTP port
-                          </label>
-                          <input
-                            id="bootstrapper-http-port"
-                            type="text"
-                            inputMode="numeric"
-                            value={clientForm.http_port}
-                            disabled={clientBusy}
-                            onChange={(event) => patchClient({ http_port: event.target.value })}
-                          />
-                        </div>
-                        <div className="config-field">
-                          <label htmlFor="bootstrapper-https-port">
-                            HTTPS port
-                          </label>
-                          <input
-                            id="bootstrapper-https-port"
-                            type="text"
-                            inputMode="numeric"
-                            value={clientForm.https_port}
-                            disabled={clientBusy}
-                            onChange={(event) => patchClient({ https_port: event.target.value })}
-                          />
-                          <span className="config-help">
-                            Match the host&apos;s ports. Defaults: HTTP 80, HTTPS 443.
-                          </span>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <p className="muted config-help remote-server-note">
-                    {
-                      "Local launches automatically connect to 127.0.0.1 on SpaceNinjaServer's configured ports. Turn off Auto-start local SpaceNinjaServer in Settings to connect to a remote server."
-                    }
-                  </p>
-                )}
 
                 {clientLoadedId !== selectedId || !clientForm || !clientSaved ? (
                   <p className="config-help" role="status">
@@ -1698,6 +1716,379 @@ export function ConfigView({
               </>
             )}
           </form>
+          ) : null}
+
+          {configSection === "multiplayer" ? (
+            <div
+              id="config-panel-multiplayer"
+              className="multiplayer-stack"
+              role="tabpanel"
+              aria-labelledby="config-tab-multiplayer"
+            >
+              <form
+                id="config-panel-multiplayer-host"
+                className="settings-section config-section config-panel"
+                noValidate
+                onSubmit={(event) => void saveServer(event)}
+              >
+                <div className="config-section-heading">
+                  <h2 id="multiplayer-host-heading">Host a server</h2>
+                  <span className="config-file-label">OpenWF-Core\ServerData\config.json</span>
+                </div>
+                <p>Let friends connect to SpaceNinjaServer running on this PC.</p>
+
+                <label className="setting-row toggle-row multiplayer-toggle">
+                  <span>
+                    <strong>
+                      Allow network connections
+                    </strong>
+                    <span>
+                      {serverForm.bindAddress === "0.0.0.0"
+                        ? "SpaceNinjaServer listens on all network interfaces."
+                        : serverForm.bindAddress === "127.0.0.1"
+                          ? "Only this PC can connect to SpaceNinjaServer."
+                          : `Using custom bind address ${serverForm.bindAddress} from config.json. Toggling replaces it.`}
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={serverForm.bindAddress !== "127.0.0.1"}
+                    disabled={serverLocked}
+                    onChange={(event) =>
+                      patchServer({
+                        bindAddress: event.target.checked ? "0.0.0.0" : "127.0.0.1",
+                      })
+                    }
+                  />
+                </label>
+
+                {serverForm.bindAddress !== "127.0.0.1" && firewallNeedsAttention ? (
+                  <div className="banner is-warning firewall-alert" role="alert">
+                    <div>
+                      <strong>Node.js is not allowed on both Private and Public networks</strong>
+                      <p>
+                        Friends may not be able to connect until Windows Firewall allows the bundled
+                        Node.js runtime.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="button secondary compact"
+                      onClick={() =>
+                        document
+                          .getElementById("multiplayer-firewall")
+                          ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                      }
+                    >
+                      Review firewall
+                    </button>
+                  </div>
+                ) : null}
+
+                {serverForm.bindAddress !== "127.0.0.1" ? (
+                  <div className="hosting-address">
+                    <div className="config-field">
+                      <label htmlFor="sns-my-address">
+                        Host address (myAddress)
+                      </label>
+                      <input
+                        id="sns-my-address"
+                        type="text"
+                        spellCheck={false}
+                        autoComplete="off"
+                        placeholder="e.g. 26.x.x.x (Radmin / Tailscale / LAN IP)"
+                        value={serverForm.myAddress}
+                        disabled={serverLocked}
+                        onChange={(event) => patchServer({ myAddress: event.target.value })}
+                      />
+                      <span className="config-help">
+                        Use your LAN, Radmin VPN, public IP if port forwarding, or other multiplayer
+                        VPN address.
+                      </span>
+                    </div>
+                    <p className="hosting-note">
+                      Friends enter <code>{displayHostAddress(serverForm.myAddress)}</code> in
+                      Server address (browser test:{" "}
+                      <code>{`http://${displayHostAddress(serverForm.myAddress)}${serverForm.httpPort === "80" ? "" : `:${serverForm.httpPort}`}`}</code>).
+                    </p>
+                    <div className="hosting-nrs-row">
+                      <span className="config-help">
+                        Set NRS presence under Services &amp; NRS for squad features.
+                      </span>
+                      <button
+                        type="button"
+                        className="button secondary compact"
+                        onClick={() => setConfigSection("services")}
+                      >
+                        Open Services &amp; NRS
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="config-subsection multiplayer-firewall" id="multiplayer-firewall">
+                  <div className="config-subsection-heading">
+                    <div>
+                      <h3>Windows Firewall (Node.js)</h3>
+                      <p>
+                        Checking is read-only. Allowing Node.js in Windows Firewall asks Windows
+                        for administrator permission.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="diagnostics-actions">
+                    <button
+                      type="button"
+                      className="button secondary compact"
+                      disabled={!runtimeReady || firewallBusy !== null}
+                      onClick={() => void checkFirewall()}
+                    >
+                      {firewallBusy === "check" ? "Checking…" : "Check firewall"}
+                    </button>
+                    <button
+                      type="button"
+                      className="button primary compact"
+                      disabled={!runtimeReady || firewallBusy !== null}
+                      onClick={() => void allowFirewall()}
+                    >
+                      {firewallBusy === "allow"
+                        ? "Waiting for Windows…"
+                        : "Allow Node.js in Windows Firewall"}
+                    </button>
+                  </div>
+                  {!runtimeReady ? (
+                    <p className="config-help">
+                      Install the OpenWF runtime first to check or allow the bundled Node.js
+                      executable.
+                    </p>
+                  ) : null}
+                  {firewall ? (
+                    <div className="firewall-status" role="status">
+                      {firewall.runtimeInstalled && firewall.checked ? (
+                        <div
+                          className="firewall-profiles"
+                          aria-label="Windows Firewall profile status"
+                        >
+                          <span
+                            className={`firewall-profile ${firewall.privateAllowed ? "is-allowed" : "is-blocked"}`}
+                          >
+                            <strong>Private</strong>
+                            <span>
+                              {firewall.privateAllowed
+                                ? "Allowed"
+                                : firewall.hasBlockRule
+                                  ? "Blocked"
+                                  : "Not allowed"}
+                            </span>
+                          </span>
+                          <span
+                            className={`firewall-profile ${firewall.publicAllowed ? "is-allowed" : "is-blocked"}`}
+                          >
+                            <strong>Public</strong>
+                            <span>
+                              {firewall.publicAllowed
+                                ? "Allowed"
+                                : firewall.hasBlockRule
+                                  ? "Blocked"
+                                  : "Not allowed"}
+                            </span>
+                          </span>
+                          <span
+                            className={`firewall-profile ${firewall.hasBlockRule ? "is-blocked" : "is-allowed"}`}
+                          >
+                            <strong>Block rule</strong>
+                            <span>{firewall.hasBlockRule ? "Present" : "None"}</span>
+                          </span>
+                        </div>
+                      ) : null}
+                      <p className="config-help">{firewall.summary}</p>
+                      {firewall.hasBlockRule ? (
+                        <p className="firewall-warning" role="alert">
+                          An inbound Block rule for this Node.js copy overrides allow rules. Use
+                          Allow Node.js in Windows Firewall to replace it.
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <p className="config-help">Firewall status has not been checked yet.</p>
+                  )}
+                  {firewallError ? (
+                    <p className="firewall-error" role="alert">
+                      {firewallError.message}
+                    </p>
+                  ) : null}
+                  {firewallNotice ? (
+                    <p className="success-text" role="status">
+                      {firewallNotice}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div className="config-actions">
+                  <button
+                    type="submit"
+                    className="button primary"
+                    disabled={!serverDirty || serverLocked}
+                  >
+                    {serverAction === "save" ? "Saving…" : "Save host settings"}
+                  </button>
+                  <span className="config-dirty">
+                    {!runtimeReady
+                      ? "Install the runtime first."
+                      : serverDirty
+                        ? "Unsaved host changes"
+                        : "Host settings are saved"}
+                  </span>
+                </div>
+              </form>
+
+              <form
+                id="config-panel-multiplayer-join"
+                className="settings-section config-section config-panel"
+                noValidate
+                onSubmit={(event) => void saveClient(event)}
+              >
+                <div className="config-section-heading">
+                  <h2 id="multiplayer-join-heading">Join a friend&apos;s server</h2>
+                  <span className="config-file-label">Client Config.json</span>
+                </div>
+                <p>Point an installed build at another SpaceNinjaServer.</p>
+
+                <label className="setting-row toggle-row multiplayer-toggle">
+                  <span>
+                    <strong>
+                      Auto-start local SpaceNinjaServer
+                    </strong>
+                    <span>
+                      Shared with Config &gt; Server. Turn off to connect this build to the server
+                      address below.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={autoStartServer}
+                    disabled={preferenceBusy !== null}
+                    onChange={(event) => void changeAutoStartServer(event.target.checked)}
+                  />
+                </label>
+                {autoStartServer ? (
+                  <p className="config-help remote-server-note-inline">
+                    These fields are used when Auto-start local SpaceNinjaServer is turned off.
+                  </p>
+                ) : null}
+
+                {installed === null ? (
+                  <p className="config-help">Checking installed builds…</p>
+                ) : installed.length === 0 ? (
+                  <div className="config-empty" role="note">
+                    <strong>No game builds are installed yet.</strong>
+                    <p>Install a build from Versions to configure it here.</p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="config-field build-selector">
+                      <label htmlFor="multiplayer-instance">Installed build</label>
+                      <select
+                        id="multiplayer-instance"
+                        value={selectedId}
+                        disabled={clientBusy}
+                        onChange={(event) => setSelectedId(event.target.value)}
+                      >
+                        {installed.map((game) => (
+                          <option value={game.id} key={game.id}>
+                            {game.version}
+                            {game.id === game.version ? "" : ` (${game.id})`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {restrictedBuildLabel ? (
+                      <p className="config-help build-restriction-note" role="note">
+                        This build includes only: {restrictedBuildLabel}.
+                      </p>
+                    ) : null}
+
+                    {clientLoadedId !== selectedId || !clientForm || !clientSaved ? (
+                      <p className="config-help" role="status">
+                        {clientLoading || clientUnavailableId !== selectedId
+                          ? "Loading Bootstrapper settings…"
+                          : "Bootstrapper settings aren’t available for this build."}
+                      </p>
+                    ) : (
+                      <>
+                        <div className="config-field-grid remote-server-fields">
+                          <div className="config-field">
+                            <label htmlFor="multiplayer-server-host">
+                              Server address (server_host)
+                            </label>
+                            <input
+                              id="multiplayer-server-host"
+                              type="text"
+                              spellCheck={false}
+                              autoComplete="off"
+                              placeholder="e.g. 26.x.x.x"
+                              value={clientForm.server_host}
+                              disabled={clientBusy}
+                              onChange={(event) =>
+                                patchClient({ server_host: event.target.value })
+                              }
+                            />
+                            <span className="config-help">
+                              Enter the host&apos;s LAN, VPN, or port-forwarded address.
+                            </span>
+                          </div>
+                          <div className="config-field">
+                            <label htmlFor="multiplayer-http-port">HTTP port</label>
+                            <input
+                              id="multiplayer-http-port"
+                              type="text"
+                              inputMode="numeric"
+                              value={clientForm.http_port}
+                              disabled={clientBusy}
+                              onChange={(event) =>
+                                patchClient({ http_port: event.target.value })
+                              }
+                            />
+                          </div>
+                          <div className="config-field">
+                            <label htmlFor="multiplayer-https-port">HTTPS port</label>
+                            <input
+                              id="multiplayer-https-port"
+                              type="text"
+                              inputMode="numeric"
+                              value={clientForm.https_port}
+                              disabled={clientBusy}
+                              onChange={(event) =>
+                                patchClient({ https_port: event.target.value })
+                              }
+                            />
+                            <span className="config-help">
+                              Match the host&apos;s ports. Defaults: HTTP 80, HTTPS 443.
+                            </span>
+                          </div>
+                        </div>
+                        <div className="config-actions">
+                          <button
+                            type="submit"
+                            className="button primary"
+                            disabled={!clientDirty || clientBusy || clientLoading}
+                          >
+                            {clientBusy ? "Saving…" : "Save join settings"}
+                          </button>
+                          <span className="config-dirty">
+                            {clientDirty
+                              ? `Unsaved changes for ${selectedVersion}`
+                              : "Join settings are saved"}
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+              </form>
+            </div>
           ) : null}
         </>
       )}

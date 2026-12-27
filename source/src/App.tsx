@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import {
@@ -93,6 +94,12 @@ const SIDEBAR_LINKS: ReadonlyArray<{
     label: "GitHub",
     tooltip: "Open https://github.com/andomort/OpenWF-Launcher",
     accessibleLabel: "Open the OpenWF-Launcher GitHub repository in your default browser",
+  },
+  {
+    target: "launcherGuide",
+    label: "Guide",
+    tooltip: "Open https://github.com/andomort/OpenWF-Launcher/blob/main/GUIDE.md",
+    accessibleLabel: "Open the OpenWF-Launcher guide in your default browser",
   },
 ];
 
@@ -231,6 +238,19 @@ function ExternalLinkIcon({ target }: { target: ExternalLinkTarget }) {
       </svg>
     );
   }
+  if (target === "launcherGuide") {
+    return (
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path
+          d="M5 4.5h6.5a2 2 0 0 1 2 2V20a2 2 0 0 0-2-1.5H5Zm14 0h-3.5a2 2 0 0 0-2 2V20a2 2 0 0 1 2-1.5h3.5Z"
+          fill="none"
+          stroke="currentColor"
+          strokeLinejoin="round"
+          strokeWidth="1.6"
+        />
+      </svg>
+    );
+  }
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
       <path
@@ -314,6 +334,7 @@ export default function App() {
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [dismissedRollbackAt, setDismissedRollbackAt] = useState<string | null>(null);
   const [launcherUpdateFocus, setLauncherUpdateFocus] = useState(0);
+  const [launcherVersion, setLauncherVersion] = useState<string | null>(null);
   const [displayUnits, setDisplayUnits] = useState<DisplayUnits>(DEFAULT_DISPLAY_UNITS);
   const [generalSettingsFocus, setGeneralSettingsFocus] = useState(0);
   const [launcherFolderFocus, setLauncherFolderFocus] = useState(0);
@@ -325,6 +346,20 @@ export default function App() {
   const bootStarted = useRef(false);
   const startupUpdateCheckStarted = useRef(false);
   const closeCheckInFlightRef = useRef(false);
+
+  useEffect(() => {
+    let disposed = false;
+    void getVersion()
+      .then((version) => {
+        if (!disposed && version.trim()) setLauncherVersion(version.trim());
+      })
+      .catch(() => {
+        // Keep the fallback label when the app version API is unavailable.
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -854,7 +889,9 @@ export default function App() {
               </button>
             ))}
           </nav>
-          <div className="sidebar-tagline">Unofficial archive launcher</div>
+          <div className="sidebar-tagline">
+            {launcherVersion ? `Launcher Version ${launcherVersion}` : "Launcher"}
+          </div>
           {externalLinkError ? (
             <div className="sidebar-link-error" role="alert">
               {externalLinkError}

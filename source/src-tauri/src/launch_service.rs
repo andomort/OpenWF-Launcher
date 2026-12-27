@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::layout::LauncherLayout;
 use crate::live_guard::{describe_running_warframes, running_external_warframe_processes};
-use crate::log_rotation::{RotatingLog, pump_reader_to_log, wait_for_pump};
+use crate::log_rotation::{RotatingLog, pump_reader_to_logs, wait_for_pump};
 use crate::process_job::ProcessJob;
 use crate::server_data::SERVER_CONFIG_ARGUMENT;
 
@@ -146,9 +146,14 @@ impl Drop for ServerFallbackGuard {
 #[derive(Debug)]
 pub struct ManagedLaunch {
     game: Option<GameChild>,
+    /// Separate ownership job for the game tree. Keeping it apart from the
+    /// server job lets "Stop game (keep server)" terminate only Warframe.
+    game_job: Option<ProcessJob>,
     server: Option<ServerChild>,
     /// PowerShell Get-Content viewer for the server log in visible-console mode.
     console_viewer: Option<ServerChild>,
+    /// Live combined server output log used by the console viewer.
+    console_log_path: Option<PathBuf>,
     pub profile_directory: PathBuf,
     /// Persistent SpaceNinjaServer database/config root, outside game versions.
     pub server_data_directory: PathBuf,
@@ -163,6 +168,9 @@ pub struct ManagedLaunch {
     started_at: std::time::Instant,
     /// `None` while running, `Some(None)` when Windows reports no code.
     game_exit_code: Option<Option<i32>>,
+    /// True when the game was attached to an already-running standalone
+    /// server; a game exit then returns to standalone server-only mode.
+    keep_server_after_game_exit: bool,
     /// Closing the last handle kills all remaining processes in this session,
     /// including when the launcher process itself exits unexpectedly.
     _job: ProcessJob,
@@ -185,6 +193,15 @@ impl ManagedLaunch {
     /// True when this launch owns SpaceNinjaServer without launching a game.
     pub fn server_only(&self) -> bool {
         self.server.is_some() && self.game.is_none()
+    }
+
+    pub fn keep_server_after_game_exit(&self) -> bool {
+        self.keep_server_after_game_exit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn console_viewer_pid(&self) -> Option<u32> {
+        self.console_viewer.as_ref().and_then(|viewer| viewer.id())
     }
 
     pub fn http_port(&self) -> Option<u16> {
@@ -249,6 +266,7 @@ impl ManagedLaunch {
     pub async fn stop(self) {
         let ManagedLaunch {
             game,
+            game_job,
             server,
             mut console_viewer,
             log_pumps: pumps,
@@ -260,6 +278,7 @@ impl ManagedLaunch {
         // Descendants inherit the log pipes, so a live job would otherwise
         // keep the pumps open and stall shutdown.
         drop(job);
+        drop(game_job);
         if let Some(mut game) = game {
             let _ = game.try_wait();
             let _ = game.kill();
@@ -278,6 +297,96 @@ impl ManagedLaunch {
         }
         drop(fallback_guard);
     }
+
+    fn console_viewer_running(&mut self) -> bool {
+        let Some(viewer) = self.console_viewer.as_mut() else {
+            return false;
+        };
+        match viewer.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.console_viewer = None;
+                false
+            }
+        }
+    }
+
+    fn ensure_console_viewer_with<F>(&mut self, spawn_viewer: F) -> Result<(), LaunchError>
+    where
+        F: FnOnce(&Path, &Path, &ProcessJob) -> Result<ServerChild, LaunchError>,
+    {
+        if self.console_viewer_running() {
+            return Ok(());
+        }
+        let log_path = self.console_log_path.clone().ok_or_else(|| {
+            LaunchError::Prepare(
+                "the server log path is unavailable for the console viewer".to_owned(),
+            )
+        })?;
+        let log_directory = log_path.parent().ok_or_else(|| {
+            LaunchError::Prepare("the server log path has no parent directory".to_owned())
+        })?;
+        let viewer = spawn_viewer(log_directory, &log_path, &self._job)?;
+        self.console_viewer = Some(viewer);
+        Ok(())
+    }
+
+    fn ensure_console_viewer(&mut self) -> Result<(), LaunchError> {
+        self.ensure_console_viewer_with(spawn_console_viewer)
+    }
+
+    fn record_console_viewer_restart_failure(&self, error: &LaunchError) {
+        let detail = error.to_string();
+        crate::launcher_log::record_process(
+            "WARN",
+            "server.console_viewer_restart_failed",
+            &[("error", detail.as_str())],
+        );
+    }
+
+    /// Clean up an exited game and return ownership of the still-running
+    /// SpaceNinjaServer, console viewer, and server job to standalone mode.
+    pub(crate) fn transition_to_server_only_after_game_exit(&mut self) {
+        drop(self.game.take());
+        drop(self.game_job.take());
+        self.fallback_guard = None;
+        self.game_exit_code = None;
+        self.profile_directory = PathBuf::new();
+        self.started_at = std::time::Instant::now();
+        if let Err(error) = self.ensure_console_viewer() {
+            self.record_console_viewer_restart_failure(&error);
+        }
+    }
+
+    async fn stop_game_and_keep_server_with<F>(
+        &mut self,
+        spawn_viewer: F,
+    ) -> Result<(), LaunchError>
+    where
+        F: FnOnce(&Path, &Path, &ProcessJob) -> Result<ServerChild, LaunchError>,
+    {
+        self.keep_server_after_game_exit = true;
+        let game = self.game.take();
+        let game_job = self.game_job.take();
+        drop(game_job);
+        if let Some(mut game) = game {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = game.kill();
+                let _ = game.wait();
+            })
+            .await;
+        }
+        self.fallback_guard = None;
+        self.game_exit_code = None;
+        self.profile_directory = PathBuf::new();
+        self.started_at = std::time::Instant::now();
+        self.ensure_console_viewer_with(spawn_viewer)
+    }
+
+    pub(crate) async fn stop_game_and_keep_server(&mut self) -> Result<(), LaunchError> {
+        self.stop_game_and_keep_server_with(spawn_console_viewer)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -286,9 +395,11 @@ pub(crate) fn test_managed_launch(
     server: ServerChild,
     viewer: Option<ServerChild>,
 ) -> ManagedLaunch {
-    let job = ProcessJob::kill_on_close().expect("test process job");
-    job.assign(game.as_raw_handle())
+    let game_job = ProcessJob::kill_on_close().expect("test game job");
+    game_job
+        .assign(game.as_raw_handle())
         .expect("assign test game process");
+    let job = ProcessJob::kill_on_close().expect("test server job");
     job.assign(server.raw_handle().expect("test server handle"))
         .expect("assign test server process");
     if let Some(viewer) = &viewer {
@@ -297,8 +408,10 @@ pub(crate) fn test_managed_launch(
     }
     ManagedLaunch {
         game: Some(game),
+        game_job: Some(game_job),
         server: Some(server),
         console_viewer: viewer,
+        console_log_path: None,
         profile_directory: PathBuf::from("test-profile"),
         server_data_directory: PathBuf::from("test-ServerData"),
         http_port: Some(18080),
@@ -309,6 +422,7 @@ pub(crate) fn test_managed_launch(
         fallback_guard: None,
         started_at: std::time::Instant::now(),
         game_exit_code: None,
+        keep_server_after_game_exit: false,
         _job: job,
     }
 }
@@ -320,8 +434,10 @@ pub(crate) fn test_client_only_launch(game: GameChild) -> ManagedLaunch {
         .expect("assign test game process");
     ManagedLaunch {
         game: Some(game),
+        game_job: None,
         server: None,
         console_viewer: None,
+        console_log_path: None,
         profile_directory: PathBuf::from("test-profile"),
         server_data_directory: PathBuf::from("test-ServerData"),
         http_port: None,
@@ -332,6 +448,7 @@ pub(crate) fn test_client_only_launch(game: GameChild) -> ManagedLaunch {
         fallback_guard: None,
         started_at: std::time::Instant::now(),
         game_exit_code: None,
+        keep_server_after_game_exit: false,
         _job: job,
     }
 }
@@ -343,8 +460,10 @@ pub(crate) fn test_server_only_launch(server: ServerChild) -> ManagedLaunch {
         .expect("assign test server process");
     ManagedLaunch {
         game: None,
+        game_job: None,
         server: Some(server),
         console_viewer: None,
+        console_log_path: None,
         profile_directory: PathBuf::new(),
         server_data_directory: PathBuf::from("test-ServerData"),
         http_port: Some(18080),
@@ -355,8 +474,22 @@ pub(crate) fn test_server_only_launch(server: ServerChild) -> ManagedLaunch {
         fallback_guard: None,
         started_at: std::time::Instant::now(),
         game_exit_code: None,
+        keep_server_after_game_exit: false,
         _job: job,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_attached_game_launch(
+    game: GameChild,
+    server: ServerChild,
+    viewer: Option<ServerChild>,
+    console_log_path: Option<PathBuf>,
+) -> ManagedLaunch {
+    let mut launch = test_managed_launch(game, server, viewer);
+    launch.keep_server_after_game_exit = true;
+    launch.console_log_path = console_log_path;
+    launch
 }
 
 #[derive(Debug, Error)]
@@ -799,8 +932,10 @@ pub async fn launch_local_with_options(
         .await?;
         return Ok(ManagedLaunch {
             game: Some(game),
+            game_job: None,
             server: None,
             console_viewer: None,
+            console_log_path: None,
             profile_directory: profile_directory.to_owned(),
             server_data_directory: LauncherLayout::new(launcher_root).server_data_dir(),
             http_port: None,
@@ -811,6 +946,7 @@ pub async fn launch_local_with_options(
             fallback_guard: None,
             started_at: std::time::Instant::now(),
             game_exit_code: None,
+            keep_server_after_game_exit: false,
             _job: job,
         });
     }
@@ -869,11 +1005,20 @@ pub async fn launch_local_with_options(
         options.show_server_console,
     )
     .await?;
+    let game_job = match ProcessJob::kill_on_close() {
+        Ok(job) => job,
+        Err(error) => {
+            started.stop().await;
+            return Err(LaunchError::Prepare(format!(
+                "create game ownership job: {error}"
+            )));
+        }
+    };
     let game = match spawn_game_for_job(
         instance_directory,
         &launch_configuration.executable_name,
         &launch_configuration.arguments,
-        &started.job,
+        &game_job,
     )
     .await
     {
@@ -886,8 +1031,10 @@ pub async fn launch_local_with_options(
 
     Ok(ManagedLaunch {
         game: Some(game),
+        game_job: Some(game_job),
         server: Some(started.server),
         console_viewer: started.console_viewer,
+        console_log_path: Some(started.console_log_path),
         profile_directory: profile_directory.to_owned(),
         server_data_directory: server_data.data_root,
         http_port: Some(started.http_port),
@@ -898,6 +1045,7 @@ pub async fn launch_local_with_options(
         fallback_guard,
         started_at: std::time::Instant::now(),
         game_exit_code: None,
+        keep_server_after_game_exit: false,
         _job: started.job,
     })
 }
@@ -962,8 +1110,10 @@ pub async fn launch_server_only_with_options(
     .await?;
     Ok(ManagedLaunch {
         game: None,
+        game_job: None,
         server: Some(started.server),
         console_viewer: started.console_viewer,
+        console_log_path: Some(started.console_log_path),
         profile_directory: PathBuf::new(),
         server_data_directory: server_data.data_root,
         http_port: Some(started.http_port),
@@ -974,14 +1124,93 @@ pub async fn launch_server_only_with_options(
         fallback_guard: None,
         started_at: std::time::Instant::now(),
         game_exit_code: None,
+        keep_server_after_game_exit: false,
         _job: started.job,
     })
+}
+
+/// Attach a game to an already-running standalone SpaceNinjaServer without
+/// starting, restarting, or reconfiguring the server. The game gets its own
+/// ownership job so it can be stopped while the server remains alive.
+pub async fn attach_game_to_existing_server(
+    launch: &mut ManagedLaunch,
+    launcher_root: &Path,
+    instance_directory: &Path,
+    profile_directory: &Path,
+    allow_missing_chat_server: bool,
+) -> Result<(), LaunchError> {
+    if !launch.server_only() {
+        return Err(LaunchError::Prepare(
+            "the active session is not a standalone SpaceNinjaServer".to_owned(),
+        ));
+    }
+    if !launch.is_running() {
+        return Err(LaunchError::Prepare(
+            "the standalone SpaceNinjaServer is no longer running".to_owned(),
+        ));
+    }
+    let running = running_external_warframe_processes(launcher_root)
+        .map_err(|error| LaunchError::LiveGuard(error.to_string()))?;
+    if !running.is_empty() {
+        return Err(LaunchError::LiveWarframeRunning(
+            describe_running_warframes(&running),
+        ));
+    }
+    let http_port = launch.http_port().ok_or_else(|| {
+        LaunchError::Prepare("the standalone SpaceNinjaServer HTTP port is unavailable".to_owned())
+    })?;
+    let https_port = launch.https_port().ok_or_else(|| {
+        LaunchError::Prepare("the standalone SpaceNinjaServer HTTPS port is unavailable".to_owned())
+    })?;
+    let manifest =
+        crate::installed_manifest::load_manifest(instance_directory).map_err(|error| {
+            LaunchError::InvalidLayout(format!("installed integrity record: {error}"))
+        })?;
+    if !allow_missing_chat_server
+        && let Some(warning) = chat_server_warning(launcher_root, &manifest)
+    {
+        return Err(LaunchError::ChatServerRequired(warning));
+    }
+    let fallback_label = crate::user_install_import::server_fallback_build_label(
+        &manifest.catalog_id,
+        &manifest.target_version,
+    )
+    .map_err(LaunchError::InvalidLayout)?;
+    let launch_configuration =
+        prepare_game_launch(instance_directory, profile_directory, http_port, https_port)?;
+    let fallback_guard = fallback_label
+        .as_deref()
+        .map(|label| ServerFallbackGuard::apply(launcher_root, label))
+        .transpose()?;
+    if !launch.is_running() {
+        return Err(LaunchError::Prepare(
+            "the standalone SpaceNinjaServer stopped before the game could start".to_owned(),
+        ));
+    }
+    let game_job = ProcessJob::kill_on_close()
+        .map_err(|error| LaunchError::Prepare(format!("create game ownership job: {error}")))?;
+    let game = spawn_game_for_job(
+        instance_directory,
+        &launch_configuration.executable_name,
+        &launch_configuration.arguments,
+        &game_job,
+    )
+    .await?;
+    launch.game = Some(game);
+    launch.game_job = Some(game_job);
+    launch.profile_directory = profile_directory.to_owned();
+    launch.fallback_guard = fallback_guard;
+    launch.keep_server_after_game_exit = true;
+    launch.game_exit_code = None;
+    launch.started_at = std::time::Instant::now();
+    Ok(())
 }
 
 struct StartedServer {
     job: ProcessJob,
     server: ServerChild,
     console_viewer: Option<ServerChild>,
+    console_log_path: PathBuf,
     log_pumps: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
     http_port: u16,
     https_port: u16,
@@ -1023,10 +1252,10 @@ async fn spawn_managed_server(
 ) -> Result<StartedServer, LaunchError> {
     let job = ProcessJob::kill_on_close()
         .map_err(|error| LaunchError::Prepare(format!("create process ownership job: {error}")))?;
-    let console_log_path = log_directory.join("sns-service.console.log");
+    let console_log_path = log_directory.join("server.log");
     let stderr_log_path = log_directory.join("sns-service.stderr.log");
     let mut server_command = ServerCommand::new(node_executable);
-    let (stdout_log, stderr_log) = if show_server_console {
+    let (stdout_logs, stderr_logs) = if show_server_console {
         // Node writes to a fresh log for this launch. A console-subsystem
         // PowerShell viewer tails that log in a new console, so output is both
         // visible and retained. Redirecting Node to the new console directly
@@ -1035,18 +1264,21 @@ async fn spawn_managed_server(
             LaunchError::Prepare(format!("open {}: {error}", console_log_path.display()))
         })?;
         let shared = Arc::new(Mutex::new(output));
-        (shared.clone(), shared)
+        (vec![shared.clone()], vec![shared])
     } else {
-        (
-            Arc::new(Mutex::new(
-                RotatingLog::open(&log_directory.join("sns-service.stdout.log")).map_err(
-                    |error| LaunchError::Prepare(format!("open server stdout log: {error}")),
-                )?,
-            )),
-            Arc::new(Mutex::new(RotatingLog::open(&stderr_log_path).map_err(
-                |error| LaunchError::Prepare(format!("open server stderr log: {error}")),
-            )?)),
-        )
+        let combined = Arc::new(Mutex::new(
+            RotatingLog::open(&console_log_path)
+                .map_err(|error| LaunchError::Prepare(format!("open server log: {error}")))?,
+        ));
+        let stdout = Arc::new(Mutex::new(
+            RotatingLog::open(&log_directory.join("sns-service.stdout.log")).map_err(|error| {
+                LaunchError::Prepare(format!("open server stdout log: {error}"))
+            })?,
+        ));
+        let stderr = Arc::new(Mutex::new(RotatingLog::open(&stderr_log_path).map_err(
+            |error| LaunchError::Prepare(format!("open server stderr log: {error}")),
+        )?));
+        (vec![combined.clone(), stdout], vec![combined, stderr])
     };
     server_command
         .args([
@@ -1082,10 +1314,10 @@ async fn spawn_managed_server(
     }
     let mut log_pumps = Vec::new();
     if let Some(stdout) = server.stdout.take() {
-        log_pumps.push(tokio::spawn(pump_reader_to_log(stdout, stdout_log)));
+        log_pumps.push(tokio::spawn(pump_reader_to_logs(stdout, stdout_logs)));
     }
     if let Some(stderr) = server.stderr.take() {
-        log_pumps.push(tokio::spawn(pump_reader_to_log(stderr, stderr_log)));
+        log_pumps.push(tokio::spawn(pump_reader_to_logs(stderr, stderr_logs)));
     }
     let console_viewer = if show_server_console {
         let viewer = spawn_console_viewer(log_directory, &console_log_path, &job);
@@ -1124,6 +1356,7 @@ async fn spawn_managed_server(
         job,
         server,
         console_viewer,
+        console_log_path,
         log_pumps,
         http_port,
         https_port,
@@ -1160,7 +1393,7 @@ async fn spawn_game_for_job(
     Ok(game)
 }
 
-fn spawn_console_viewer(
+pub(crate) fn spawn_console_viewer(
     log_directory: &Path,
     log_path: &Path,
     job: &ProcessJob,
@@ -1401,6 +1634,8 @@ pub(crate) fn classify_server_exit(exit_code: Option<i32>, log_text: &str) -> La
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::process::Stdio;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     use super::{
@@ -1409,6 +1644,69 @@ mod tests {
     };
     use crate::layout::LauncherLayout;
     use crate::server_data::{DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT};
+
+    /// The live guard inspects process names system-wide. Serialize the tests
+    /// that either create a synthetic Warframe.exe or call the launch guard so
+    /// a parallel fixture cannot block an unrelated launch test.
+    static LIVE_GUARD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn process_listed(pid: u32) -> bool {
+        let filter = format!("PID eq {pid}");
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .output()
+            .expect("tasklist");
+        String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    async fn wait_until_process_exits(pid: u32) {
+        for _ in 0..40 {
+            if !process_listed(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!process_listed(pid), "process {pid} must exit");
+    }
+
+    async fn spawn_synthetic_long_lived_process() -> tokio::process::Child {
+        let mut command = tokio::process::Command::new("cmd");
+        command
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW);
+        command.spawn().expect("long-lived synthetic process")
+    }
+
+    fn write_synthetic_instance(
+        instance: &Path,
+        executable_bytes: Option<&[u8]>,
+        catalog_id: &str,
+    ) {
+        std::fs::create_dir_all(instance).unwrap();
+        match executable_bytes {
+            Some(bytes) => std::fs::write(instance.join("Warframe.x64.exe"), bytes).unwrap(),
+            None => {
+                let system_root = std::env::var_os("SystemRoot")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+                std::fs::copy(
+                    system_root.join("System32").join("ping.exe"),
+                    instance.join("Warframe.x64.exe"),
+                )
+                .expect("copy ping as synthetic Warframe");
+            }
+        }
+        std::fs::write(instance.join("dwmapi.dll"), b"synthetic bootstrapper").unwrap();
+        write_launch_manifest(
+            instance,
+            catalog_id,
+            "28.9.9",
+            "Warframe.x64.exe",
+            Some("dwmapi.dll"),
+        );
+    }
 
     #[test]
     fn preflight_requires_executable_dll_and_writes_isolated_loopback_config() {
@@ -1840,6 +2138,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_only_launch_still_blocks_when_live_retail_warframe_is_running() {
+        let _live_guard = LIVE_GUARD_TEST_LOCK.lock().await;
         let root = tempdir().expect("tempdir");
         let fake_retail = root.path().join("retail").join("Warframe.exe");
         std::fs::create_dir_all(fake_retail.parent().unwrap()).unwrap();
@@ -1929,6 +2228,158 @@ mod tests {
         assert!(stopped, "server-only launch must report the exited server");
         assert!(!launch.game_exited());
         launch.stop().await;
+    }
+
+    #[tokio::test]
+    async fn attach_game_uses_running_server_and_keeps_it_alive_after_game_exit() {
+        let _live_guard = LIVE_GUARD_TEST_LOCK.lock().await;
+        let root = tempdir().expect("tempdir");
+        let launcher_root = root.path().join("launcher");
+        let instance = root.path().join("instance");
+        let profile = root.path().join("profile");
+        write_synthetic_instance(&instance, None, "steam:123456789");
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let mut launch = super::test_server_only_launch(server);
+
+        super::attach_game_to_existing_server(
+            &mut launch,
+            &launcher_root,
+            &instance,
+            &profile,
+            true,
+        )
+        .await
+        .expect("game attaches to the running standalone server");
+
+        assert_eq!(launch.server_pid(), Some(server_pid));
+        assert!(process_listed(server_pid));
+        assert!(!launch.server_only());
+        assert!(launch.keep_server_after_game_exit());
+        let game_pid = launch.game_pid().expect("game pid");
+        assert_ne!(game_pid, server_pid);
+        let parsed: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(instance.join("OpenWF/Client Config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed["server_host"], "127.0.0.1");
+        assert_eq!(parsed["http_port"], 18080);
+        assert_eq!(parsed["https_port"], 18444);
+        assert_eq!(
+            parsed["forced_profile_dir"],
+            profile.to_string_lossy().as_ref()
+        );
+
+        let mut exited = false;
+        for _ in 0..100 {
+            if launch.game_exited() {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(exited, "synthetic game without arguments must exit");
+        assert!(
+            process_listed(server_pid),
+            "the existing server must survive the attached game exiting"
+        );
+        assert_eq!(launch.server_pid(), Some(server_pid));
+
+        launch.stop().await;
+        wait_until_process_exits(server_pid).await;
+    }
+
+    #[tokio::test]
+    async fn failed_attach_keeps_the_running_standalone_server_untouched() {
+        let _live_guard = LIVE_GUARD_TEST_LOCK.lock().await;
+        let root = tempdir().expect("tempdir");
+        let launcher_root = root.path().join("launcher");
+        let instance = root.path().join("instance");
+        let profile = root.path().join("profile");
+        write_synthetic_instance(&instance, Some(b"not a PE executable"), "steam:123456789");
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let mut launch = super::test_server_only_launch(server);
+
+        let error = super::attach_game_to_existing_server(
+            &mut launch,
+            &launcher_root,
+            &instance,
+            &profile,
+            true,
+        )
+        .await
+        .expect_err("invalid synthetic executable must fail to start");
+        assert!(matches!(error, LaunchError::GameStart(_)), "{error}");
+        assert!(launch.server_only());
+        assert_eq!(launch.game_pid(), None);
+        assert_eq!(launch.server_pid(), Some(server_pid));
+        assert!(!launch.keep_server_after_game_exit());
+        assert!(
+            process_listed(server_pid),
+            "a failed game spawn must leave the standalone server running"
+        );
+
+        launch.stop().await;
+        wait_until_process_exits(server_pid).await;
+    }
+
+    #[tokio::test]
+    async fn stop_game_keep_server_spawns_missing_viewer_and_stops_only_the_game() {
+        let root = tempdir().expect("tempdir");
+        let log_path = root.path().join("server.log");
+        std::fs::write(&log_path, b"").unwrap();
+        let game = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("long-lived synthetic game");
+        let game_pid = game.id();
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let mut launch =
+            super::test_attached_game_launch(game, server, None, Some(log_path.clone()));
+        let mut captured_paths = None;
+
+        launch
+            .stop_game_and_keep_server_with(|_log_directory, requested_log, job| {
+                captured_paths = Some(requested_log.to_path_buf());
+                let mut command = tokio::process::Command::new("cmd");
+                command
+                    .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(crate::CREATE_NO_WINDOW);
+                let viewer = command.spawn().map_err(|error| {
+                    LaunchError::Prepare(format!("spawn synthetic viewer: {error}"))
+                })?;
+                let handle = viewer.raw_handle().ok_or_else(|| {
+                    LaunchError::Prepare("synthetic viewer has no process handle".to_owned())
+                })?;
+                job.assign(handle).map_err(|error| {
+                    LaunchError::Prepare(format!("assign synthetic viewer: {error}"))
+                })?;
+                Ok(viewer)
+            })
+            .await
+            .expect("stop game while keeping the server");
+
+        assert_eq!(captured_paths.as_deref(), Some(log_path.as_path()));
+        let viewer_pid = launch
+            .console_viewer_pid()
+            .expect("missing console viewer must be restarted");
+        assert_eq!(launch.game_pid(), None);
+        assert!(launch.server_only());
+        assert!(launch.keep_server_after_game_exit());
+        assert_eq!(launch.server_pid(), Some(server_pid));
+        assert!(process_listed(server_pid));
+        assert!(process_listed(viewer_pid));
+        wait_until_process_exits(game_pid).await;
+
+        launch.stop().await;
+        wait_until_process_exits(server_pid).await;
+        wait_until_process_exits(viewer_pid).await;
     }
 
     #[cfg(windows)]

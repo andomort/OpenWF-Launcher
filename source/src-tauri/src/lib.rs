@@ -161,6 +161,7 @@ pub fn run() -> i32 {
             vc_redist::install_windows_prerequisites,
             session_service::session_status,
             session_service::stop_session,
+            session_service::stop_game_keep_server,
             session_service::open_local_webui,
             external_links::open_external_link,
             session_service::remove_installed,

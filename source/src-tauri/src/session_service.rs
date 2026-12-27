@@ -339,6 +339,63 @@ impl Drop for StartingGuard<'_> {
     }
 }
 
+/// Reserves a game launch while keeping a pre-existing standalone server alive.
+/// If preparation fails before activation, ownership of the server-only launch
+/// returns to the active session slot instead of dropping (and killing) it.
+struct AttachStartingGuard<'a> {
+    sessions: &'a SessionManager,
+    instance_id: String,
+    launch: Option<ManagedLaunch>,
+    armed: bool,
+}
+
+impl<'a> AttachStartingGuard<'a> {
+    fn new(sessions: &'a SessionManager, instance_id: &str, launch: ManagedLaunch) -> Self {
+        Self {
+            sessions,
+            instance_id: instance_id.to_owned(),
+            launch: Some(launch),
+            armed: true,
+        }
+    }
+
+    fn launch_mut(&mut self) -> Option<&mut ManagedLaunch> {
+        if self.armed {
+            self.launch.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn launch(&self) -> Option<&ManagedLaunch> {
+        if self.armed {
+            self.launch.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn disarm_and_take(&mut self) -> Option<ManagedLaunch> {
+        self.armed = false;
+        self.launch.take()
+    }
+}
+
+impl Drop for AttachStartingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(launch) = self.launch.take() else {
+            return;
+        };
+        let mut state = self.sessions.lock_state();
+        if matches!(&*state, SessionState::Starting(id) if id == &self.instance_id) {
+            *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launch);
+        }
+    }
+}
+
 /// Keeps an explicit Stop visible as an occupied session until teardown of
 /// Warframe, SpaceNinjaServer, MongoDB, and the server fallback guard completes.
 /// Dropping the guard after cancellation or unwinding always clears the slot.
@@ -403,29 +460,68 @@ impl SessionManager {
         &self,
         expected_pid: Option<u32>,
     ) -> Option<SessionView> {
-        let reaped = {
+        enum ReapAction {
+            None,
+            KeepServer,
+            Stop,
+        }
+        let mut stop_pair = None;
+        {
             let mut state = self.lock_state();
-            let should_reap = match &mut *state {
+            let action = match &mut *state {
                 SessionState::Active(_, launch) => {
                     if launch.server_only() {
-                        expected_pid.is_none() && !launch.is_running()
+                        if expected_pid.is_none() && !launch.is_running() {
+                            ReapAction::Stop
+                        } else {
+                            ReapAction::None
+                        }
+                    } else if expected_pid.is_none_or(|pid| launch.game_pid() == Some(pid))
+                        && launch.game_exited()
+                    {
+                        if launch.keep_server_after_game_exit() {
+                            ReapAction::KeepServer
+                        } else {
+                            ReapAction::Stop
+                        }
                     } else {
-                        expected_pid.is_none_or(|pid| launch.game_pid() == Some(pid))
-                            && launch.game_exited()
+                        ReapAction::None
                     }
                 }
-                SessionState::Idle | SessionState::Starting(_) | SessionState::Stopping(_) => false,
-            };
-            if !should_reap {
-                None
-            } else {
-                match std::mem::replace(&mut *state, SessionState::Idle) {
-                    SessionState::Active(instance_id, launch) => Some((instance_id, launch)),
-                    _ => unreachable!("active state was checked above"),
+                SessionState::Idle | SessionState::Starting(_) | SessionState::Stopping(_) => {
+                    ReapAction::None
                 }
+            };
+            match action {
+                ReapAction::None => {}
+                ReapAction::KeepServer => {
+                    match std::mem::replace(&mut *state, SessionState::Idle) {
+                        SessionState::Active(instance_id, mut launch) => {
+                            let exit_code = launch.game_exit_code().flatten();
+                            let uptime = launch.game_uptime();
+                            if exit_code != Some(0) || uptime < Duration::from_secs(30) {
+                                crate::launcher_log::record_game_early_exit(
+                                    &instance_id,
+                                    exit_code,
+                                    uptime.as_millis(),
+                                );
+                            }
+                            launch.transition_to_server_only_after_game_exit();
+                            *state =
+                                SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launch);
+                        }
+                        _ => unreachable!("active state was checked above"),
+                    }
+                }
+                ReapAction::Stop => match std::mem::replace(&mut *state, SessionState::Idle) {
+                    SessionState::Active(instance_id, launch) => {
+                        stop_pair = Some((instance_id, launch));
+                    }
+                    _ => unreachable!("active state was checked above"),
+                },
             }
-        };
-        let (instance_id, mut launch) = reaped?;
+        }
+        let (instance_id, mut launch) = stop_pair?;
         let exit_code = launch.game_exit_code().flatten();
         let uptime = launch.game_uptime();
         let view = SessionView::from_launch(&instance_id, &launch);
@@ -463,6 +559,13 @@ impl SessionManager {
     /// Read-only occupancy check for status views; no process cleanup is run.
     pub async fn has_active_session(&self) -> bool {
         !matches!(&*self.lock_state(), SessionState::Idle)
+    }
+
+    pub(crate) fn is_server_only_active(&self) -> bool {
+        matches!(
+            &*self.lock_state(),
+            SessionState::Active(_, launch) if launch.server_only()
+        )
     }
 
     /// Ports owned by the current launcher session, if any. Read-only.
@@ -527,6 +630,76 @@ fn record_manifest_launch(
     manifest: &InstalledManifest,
 ) -> Result<(), PlayerDataError> {
     player_data::record_successful_launch(root, &manifest.target_version).map(|_| ())
+}
+
+async fn record_manifest_launch_command(
+    root: PathBuf,
+    manifest: InstalledManifest,
+) -> Result<(), SessionCommandError> {
+    let recorded = tokio::task::spawn_blocking(move || record_manifest_launch(&root, &manifest))
+        .await
+        .map_err(|error| {
+            SessionCommandError::new(
+                "player_data_worker_failed",
+                format!("Recording the successful launch stopped unexpectedly: {error}"),
+                true,
+            )
+        });
+    match recorded {
+        Ok(result) => result.map_err(SessionCommandError::from),
+        Err(error) => Err(error),
+    }
+}
+
+fn spawn_game_session_watcher(app: AppHandle, sessions: Arc<SessionManager>, watched_pid: u32) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(ended) = sessions.reap_if_game_exited(Some(watched_pid)).await {
+                let _ = app.emit("session-ended", &ended);
+                break;
+            }
+            if sessions.has_game_pid(watched_pid).await {
+                continue;
+            }
+            // An attached game returns the session to standalone server-only
+            // mode; keep watching so an exited server still clears the slot.
+            if !sessions.is_server_only_active() {
+                break;
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(ended) = sessions.reap_if_game_exited(None).await {
+                    let _ = app.emit("session-ended", &ended);
+                    break;
+                }
+                if !sessions.is_server_only_active() {
+                    break;
+                }
+            }
+            break;
+        }
+    });
+}
+
+fn spawn_server_only_session_watcher(app: AppHandle, sessions: Arc<SessionManager>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let belongs = matches!(
+                &*sessions.lock_state(),
+                SessionState::Active(id, launch)
+                    if id == SERVER_ONLY_SESSION_ID && launch.server_only()
+            );
+            if !belongs {
+                break;
+            }
+            if let Some(ended) = sessions.reap_if_game_exited(None).await {
+                let _ = app.emit("session-ended", &ended);
+                break;
+            }
+        }
+    });
 }
 
 fn ensure_no_external_live_warframe(root: &Path) -> Result<(), SessionCommandError> {
@@ -1055,7 +1228,7 @@ pub async fn launch_instance(
 
     // Reserve the session slot before any slow preparation so status, stop,
     // port checks, and support reports never wait behind prelaunch work.
-    let stale = {
+    let (stale, attached_launch) = {
         let mut state = sessions.lock_state();
         match &mut *state {
             SessionState::Starting(_) | SessionState::Stopping(_) => {
@@ -1063,20 +1236,37 @@ pub async fn launch_instance(
             }
             SessionState::Active(_, existing) => {
                 if existing.is_running() {
-                    return Err(session_already_running_error());
-                }
-                match std::mem::replace(&mut *state, SessionState::Starting(instance_id.clone())) {
-                    SessionState::Active(_, stale) => Some(stale),
-                    _ => unreachable!("active state was checked above"),
+                    if !existing.server_only() {
+                        return Err(session_already_running_error());
+                    }
+                    match std::mem::replace(
+                        &mut *state,
+                        SessionState::Starting(instance_id.clone()),
+                    ) {
+                        SessionState::Active(_, launch) => (None, Some(launch)),
+                        _ => unreachable!("active state was checked above"),
+                    }
+                } else {
+                    match std::mem::replace(
+                        &mut *state,
+                        SessionState::Starting(instance_id.clone()),
+                    ) {
+                        SessionState::Active(_, stale) => (Some(stale), None),
+                        _ => unreachable!("active state was checked above"),
+                    }
                 }
             }
             SessionState::Idle => {
                 *state = SessionState::Starting(instance_id.clone());
-                None
+                (None, None)
             }
         }
     };
     let mut starting = StartingGuard::new(sessions.inner().as_ref(), &instance_id);
+    let attach_mode = attached_launch.is_some();
+    let mut attach_guard = attached_launch.map(|launch| {
+        AttachStartingGuard::new(sessions.inner().as_ref(), &instance_id, launch)
+    });
     if let Some(stale) = stale {
         stale.stop().await;
     }
@@ -1118,7 +1308,8 @@ pub async fn launch_instance(
         port_conflict: None,
         missing_prerequisites: None,
     })?;
-    if preferences.auto_start_server {
+    let uses_local_server = attach_mode || preferences.auto_start_server;
+    if uses_local_server {
         crate::server_data::recover_server_fallback_label(&root).map_err(|error| {
             SessionCommandError::new(
                 "fallback_label_recovery_failed",
@@ -1130,15 +1321,24 @@ pub async fn launch_instance(
     // Component checks happen before launch preflight so a newer Bootstrapper
     // DLL/hotfix can be sealed into the instance manifest first. They only
     // add non-fatal warnings to logs; existing local files remain usable.
-    if preferences.auto_update_bootstrapper
-        || (preferences.auto_start_server && preferences.auto_update_server)
+    // An attached launch never updates the already-running server runtime.
+    let mut update_preferences = preferences.clone();
+    if attach_mode {
+        update_preferences.auto_start_server = false;
+    }
+    if update_preferences.auto_update_bootstrapper
+        || (update_preferences.auto_start_server && update_preferences.auto_update_server)
     {
-        let _ =
-            crate::update_service::apply_prelaunch_updates(&root, &instance, &preferences).await;
+        let _ = crate::update_service::apply_prelaunch_updates(
+            &root,
+            &instance,
+            &update_preferences,
+        )
+        .await;
     }
     let preflight_root = root.clone();
     let preflight_instance = instance.clone();
-    let verify_local_runtime = preferences.auto_start_server;
+    let verify_local_runtime = uses_local_server;
     let manifest =
         tokio::task::spawn_blocking(move || {
             launch_preflight(&preflight_root, &preflight_instance, verify_local_runtime)
@@ -1154,16 +1354,17 @@ pub async fn launch_instance(
     // This guard deliberately runs before authorize_manifest_launch, which may
     // copy a 300+ MB downgrade backup. Live Warframe must block that backup.
     ensure_no_external_live_warframe(&root)?;
-    if preferences.auto_start_server {
-        if acknowledge_missing_chat_server != Some(true)
-            && let Some(warning) = crate::launch_service::chat_server_warning(&root, &manifest)
-        {
-            return Err(SessionCommandError::new(
-                "chat_server_required",
-                warning,
-                false,
-            ));
-        }
+    if uses_local_server
+        && acknowledge_missing_chat_server != Some(true)
+        && let Some(warning) = crate::launch_service::chat_server_warning(&root, &manifest)
+    {
+        return Err(SessionCommandError::new(
+            "chat_server_required",
+            warning,
+            false,
+        ));
+    }
+    if preferences.auto_start_server && !attach_mode {
         // Real bind checks catch IIS, VMware, and other host listeners before any
         // backup or server start. The slot is held, so no launcher session owns
         // these ports; a failure carries the verified replacement pair.
@@ -1178,7 +1379,7 @@ pub async fn launch_instance(
                 )
             })??;
     }
-    let backup = if preferences.auto_start_server {
+    let backup = if uses_local_server {
         let auth_root = root.clone();
         let auth_manifest = manifest.clone();
         let auth_choice = player_data_choice.clone();
@@ -1196,6 +1397,69 @@ pub async fn launch_instance(
     } else {
         None
     };
+    if let Some(mut guard) = attach_guard.take() {
+        let allow_missing_chat = acknowledge_missing_chat_server == Some(true);
+        let Some(launch) = guard.launch_mut() else {
+            return Err(SessionCommandError::new(
+                "launch_attach_unavailable",
+                "The standalone SpaceNinjaServer launcher state was unavailable.",
+                true,
+            ));
+        };
+        crate::launch_service::attach_game_to_existing_server(
+            launch,
+            &root,
+            &instance,
+            &profile,
+            allow_missing_chat,
+        )
+        .await
+        .map_err(launch_error_to_command)?;
+        let mut view = SessionView::from_launch(
+            &instance_id,
+            guard.launch().expect("attached launch remains owned by the guard"),
+        );
+        if let Err(error) = record_manifest_launch_command(root.clone(), manifest.clone()).await {
+            if let Some(launch) = guard.launch_mut() {
+                let _ = launch.stop_game_and_keep_server().await;
+            }
+            return Err(error);
+        }
+        view.player_data_backup = backup;
+        let Some(watched_pid) = guard.launch().and_then(|launch| launch.game_pid()) else {
+            if let Some(launch) = guard.launch_mut() {
+                let _ = launch.stop_game_and_keep_server().await;
+            }
+            return Err(SessionCommandError::new(
+                "game_start_failed",
+                "The game process did not start.",
+                true,
+            ));
+        };
+        let reservation_still_mine = {
+            let state = sessions.lock_state();
+            matches!(&*state, SessionState::Starting(id) if id == &instance_id)
+        };
+        if !reservation_still_mine {
+            if let Some(launch) = guard.launch_mut() {
+                let _ = launch.stop_game_and_keep_server().await;
+            }
+            return Err(SessionCommandError::new(
+                "session_state_changed",
+                "The launch reservation was cleared before the session became active.",
+                true,
+            ));
+        }
+        let launch = guard.disarm_and_take().expect("attached launch");
+        {
+            let mut state = sessions.lock_state();
+            debug_assert!(matches!(&*state, SessionState::Starting(id) if id == &instance_id));
+            *state = SessionState::Active(instance_id.clone(), launch);
+        }
+        starting.disarm();
+        spawn_game_session_watcher(app.clone(), Arc::clone(sessions.inner()), watched_pid);
+        return Ok(view);
+    }
     let launched = launch_local_with_options(
         &instance,
         &profile,
@@ -1213,28 +1477,11 @@ pub async fn launch_instance(
     .await
     .map_err(launch_error_to_command)?;
     let mut view = SessionView::from_launch(&instance_id, &launched);
-    if preferences.auto_start_server {
-        let record_root = root;
-        let record_manifest = manifest.clone();
-        let recorded = tokio::task::spawn_blocking(move || {
-            record_manifest_launch(&record_root, &record_manifest)
-        })
-        .await
-        .map_err(|error| {
-            SessionCommandError::new(
-                "player_data_worker_failed",
-                format!("Recording the successful launch stopped unexpectedly: {error}"),
-                true,
-            )
-        });
-        let recorded = match recorded {
-            Ok(result) => result.map_err(SessionCommandError::from),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = recorded {
-            launched.stop().await;
-            return Err(error);
-        }
+    if uses_local_server
+        && let Err(error) = record_manifest_launch_command(root, manifest.clone()).await
+    {
+        launched.stop().await;
+        return Err(error);
     }
     view.player_data_backup = backup;
     let Some(watched_pid) = launched.game_pid() else {
@@ -1263,23 +1510,7 @@ pub async fn launch_instance(
         *state = SessionState::Active(instance_id, launched);
     }
     starting.disarm();
-    let watcher_sessions = Arc::clone(sessions.inner());
-    let app_handle = app.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Some(ended) = watcher_sessions
-                .reap_if_game_exited(Some(watched_pid))
-                .await
-            {
-                let _ = app_handle.emit("session-ended", &ended);
-                break;
-            }
-            if !watcher_sessions.has_game_pid(watched_pid).await {
-                break;
-            }
-        }
-    });
+    spawn_game_session_watcher(app.clone(), Arc::clone(sessions.inner()), watched_pid);
         Ok(view)
     }
     .await;
@@ -1291,6 +1522,14 @@ pub async fn launch_instance(
         );
     }
     result
+}
+
+fn standalone_server_launch_options() -> LaunchOptions {
+    LaunchOptions {
+        show_server_console: true,
+        allow_missing_chat_server: false,
+        start_local_server: true,
+    }
 }
 
 #[tauri::command]
@@ -1394,11 +1633,7 @@ pub async fn start_server_only(
             &logs,
             &node,
             Duration::from_secs(30),
-            LaunchOptions {
-                show_server_console: preferences.keep_server_console_open,
-                allow_missing_chat_server: false,
-                start_local_server: true,
-            },
+            standalone_server_launch_options(),
         )
         .await
         .map_err(launch_error_to_command)?;
@@ -1423,25 +1658,7 @@ pub async fn start_server_only(
             *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launched);
         }
         starting.disarm();
-        let watcher_sessions = Arc::clone(sessions.inner());
-        let app_handle = app.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let belongs = matches!(
-                    &*watcher_sessions.lock_state(),
-                    SessionState::Active(id, launch)
-                        if id == SERVER_ONLY_SESSION_ID && launch.server_only()
-                );
-                if !belongs {
-                    break;
-                }
-                if let Some(ended) = watcher_sessions.reap_if_game_exited(None).await {
-                    let _ = app_handle.emit("session-ended", &ended);
-                    break;
-                }
-            }
-        });
+        spawn_server_only_session_watcher(app.clone(), Arc::clone(sessions.inner()));
         Ok(view)
     }
     .await;
@@ -1654,6 +1871,143 @@ async fn stop_active_session(
     launch.stop().await;
     drop(guard);
     Ok(view)
+}
+
+struct KeepServerStoppingGuard<'a> {
+    sessions: &'a SessionManager,
+    launch: Option<ManagedLaunch>,
+    armed: bool,
+}
+
+impl<'a> KeepServerStoppingGuard<'a> {
+    fn new(sessions: &'a SessionManager, launch: ManagedLaunch) -> Self {
+        Self {
+            sessions,
+            launch: Some(launch),
+            armed: true,
+        }
+    }
+
+    fn launch_mut(&mut self) -> Option<&mut ManagedLaunch> {
+        if self.armed {
+            self.launch.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn disarm_and_take(&mut self) -> Option<ManagedLaunch> {
+        self.armed = false;
+        self.launch.take()
+    }
+}
+
+impl Drop for KeepServerStoppingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(launch) = self.launch.take() else {
+            return;
+        };
+        let mut state = self.sessions.lock_state();
+        if matches!(&*state, SessionState::Stopping(_)) {
+            *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launch);
+        }
+    }
+}
+
+async fn stop_game_keep_server_on_sessions(
+    sessions: &SessionManager,
+) -> Result<SessionView, SessionCommandError> {
+    sessions.reap_exited_game().await;
+    let launch = {
+        let mut state = sessions.lock_state();
+        match &mut *state {
+            SessionState::Starting(_) => {
+                return Err(SessionCommandError::new(
+                    "session_starting",
+                    "The OpenWF session is still starting. Wait until the game is running before stopping it.",
+                    true,
+                ));
+            }
+            SessionState::Stopping(_) => {
+                return Err(SessionCommandError::new(
+                    "session_stopping",
+                    "The OpenWF session is already stopping. Wait until it finishes.",
+                    true,
+                ));
+            }
+            SessionState::Idle => {
+                return Err(SessionCommandError::new(
+                    "session_not_running",
+                    "There is no OpenWF session owned by this launcher to stop.",
+                    false,
+                ));
+            }
+            SessionState::Active(_, launch) => {
+                if !launch.server_managed() {
+                    return Err(SessionCommandError::new(
+                        "server_not_managed",
+                        "This session is using an external server, so there is no local SpaceNinjaServer to keep running.",
+                        false,
+                    ));
+                }
+                if launch.game_pid().is_none() || !launch.is_running() {
+                    return Err(SessionCommandError::new(
+                        "game_not_running",
+                        "There is no running game with a local SpaceNinjaServer in the current OpenWF session.",
+                        false,
+                    ));
+                }
+            }
+        }
+        let old = std::mem::replace(
+            &mut *state,
+            SessionState::Stopping(SERVER_ONLY_SESSION_ID.to_owned()),
+        );
+        match old {
+            SessionState::Active(_, launch) => launch,
+            _ => unreachable!("active state was checked above"),
+        }
+    };
+    let mut guard = KeepServerStoppingGuard::new(sessions, launch);
+    let Some(launch) = guard.launch_mut() else {
+        return Err(SessionCommandError::new(
+            "session_state_changed",
+            "The active OpenWF session could not be updated.",
+            true,
+        ));
+    };
+    launch
+        .stop_game_and_keep_server()
+        .await
+        .map_err(launch_error_to_command)?;
+    let launch = guard
+        .disarm_and_take()
+        .expect("stopping launch remains owned");
+    let view = SessionView::from_launch(SERVER_ONLY_SESSION_ID, &launch);
+    {
+        let mut state = sessions.lock_state();
+        debug_assert!(matches!(&*state, SessionState::Stopping(_)));
+        *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launch);
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn stop_game_keep_server(
+    app: AppHandle,
+    sessions: State<'_, Arc<SessionManager>>,
+) -> Result<SessionView, SessionCommandError> {
+    let result = stop_game_keep_server_on_sessions(sessions.inner().as_ref()).await;
+    if result.is_ok() {
+        spawn_server_only_session_watcher(app, Arc::clone(sessions.inner()));
+    }
+    if let Err(error) = &result {
+        crate::launcher_log::record_command_failure("stop_game_keep_server", error, &[]);
+    }
+    result
 }
 
 const BOOTSTRAPPER_WEBUI_PORT: u16 = 6155;
@@ -2478,7 +2832,8 @@ mod tests {
     };
     use crate::jobs::JobManager;
     use crate::launch_service::{
-        test_client_only_launch, test_managed_launch, test_server_only_launch,
+        test_attached_game_launch, test_client_only_launch, test_managed_launch,
+        test_server_only_launch,
     };
     use sha2::{Digest, Sha256};
     use std::process::Stdio;
@@ -3100,6 +3455,34 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
     }
 
+    async fn spawn_synthetic_long_lived_process() -> tokio::process::Child {
+        let mut command = tokio::process::Command::new("cmd");
+        command
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW);
+        command.spawn().expect("long-lived synthetic process")
+    }
+
+    async fn wait_until_process_exits(pid: u32) {
+        for _ in 0..40 {
+            if !process_listed(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!process_listed(pid), "process {pid} must exit");
+    }
+
+    #[test]
+    fn standalone_server_launch_options_always_show_console() {
+        let options = super::standalone_server_launch_options();
+        assert!(options.show_server_console);
+        assert!(options.start_local_server);
+        assert!(!options.allow_missing_chat_server);
+    }
+
     #[tokio::test]
     async fn normal_game_exit_reaps_owned_server_tree_and_clears_session_slot() {
         let game = std::process::Command::new("cmd")
@@ -3108,6 +3491,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("short-lived synthetic game process");
+        let game_pid = game.id();
         let mut server_command = tokio::process::Command::new("cmd");
         server_command
             .args(["/C", "ping", "-n", "30", "127.0.0.1"])
@@ -3119,6 +3503,7 @@ mod tests {
             .expect("long-lived synthetic server process");
         let server_pid = server.id().expect("server pid");
         let launch = test_managed_launch(game, server, None);
+        assert!(!launch.keep_server_after_game_exit());
         let manager = SessionManager::new();
         *manager.lock_state() = SessionState::Active("test-instance".to_owned(), launch);
 
@@ -3135,6 +3520,13 @@ mod tests {
             }
         }
         assert!(exited, "synthetic game child must exit");
+        let ended = manager
+            .reap_if_game_exited(Some(game_pid))
+            .await
+            .expect("normal auto-start launch must stop when the game exits");
+        assert_eq!(ended.instance_id, "test-instance");
+        assert!(!ended.server_only);
+        assert_eq!(ended.game_pid, Some(game_pid));
         // The guard itself performs defensive reaping, so a command that runs
         // before the background watcher still cannot see an orphaned slot.
         assert!(!manager.is_occupied().await);
@@ -3348,6 +3740,164 @@ mod tests {
         assert!(reaped.server_only);
         assert_eq!(reaped.game_pid, None);
         assert!(!manager.is_occupied().await);
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn attached_game_exit_returns_session_to_server_only_without_stopping_server_or_viewer() {
+        let game = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("short-lived synthetic game");
+        let game_pid = game.id();
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let viewer = spawn_synthetic_long_lived_process().await;
+        let viewer_pid = viewer.id().expect("viewer pid");
+        let launch = test_attached_game_launch(game, server, Some(viewer), None);
+        assert!(launch.keep_server_after_game_exit());
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("test-instance".to_owned(), launch);
+
+        let mut transitioned = false;
+        for _ in 0..100 {
+            let ended = manager.reap_if_game_exited(Some(game_pid)).await;
+            assert!(
+                ended.is_none(),
+                "an attached game exit must keep the server-only session instead of ending it"
+            );
+            if manager.is_server_only_active() {
+                transitioned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            transitioned,
+            "attached game exit must restore standalone mode"
+        );
+        wait_until_process_exits(game_pid).await;
+        assert!(process_listed(server_pid));
+        assert!(process_listed(viewer_pid));
+
+        let view = {
+            let state = manager.lock_state();
+            match &*state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, super::SERVER_ONLY_SESSION_ID);
+                    assert!(launch.server_only());
+                    assert!(launch.keep_server_after_game_exit());
+                    assert_eq!(launch.server_pid(), Some(server_pid));
+                    assert_eq!(launch.console_viewer_pid(), Some(viewer_pid));
+                    super::SessionView::from_launch(id, launch)
+                }
+                _ => panic!("attached game exit must activate the standalone server slot"),
+            }
+        };
+        assert_eq!(view.instance_id, "__server__");
+        assert!(view.server_only);
+        assert!(view.server_managed);
+        assert_eq!(view.game_pid, None);
+        assert_eq!(view.server_pid, Some(server_pid));
+        assert_eq!(manager.active_server_managed().await, Some(true));
+        assert!(manager.reap_if_game_exited(Some(game_pid)).await.is_none());
+        assert!(process_listed(server_pid));
+        assert!(process_listed(viewer_pid));
+
+        let stopped = stop_active_session(&manager)
+            .await
+            .expect("stopping the restored standalone server");
+        assert!(stopped.server_only);
+        wait_until_process_exits(server_pid).await;
+        wait_until_process_exits(viewer_pid).await;
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn stop_game_keep_server_stops_only_game_and_keeps_server_and_viewer_running() {
+        let game = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("long-lived synthetic game");
+        let game_pid = game.id();
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let viewer = spawn_synthetic_long_lived_process().await;
+        let viewer_pid = viewer.id().expect("viewer pid");
+        let launch = test_attached_game_launch(game, server, Some(viewer), None);
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("test-instance".to_owned(), launch);
+
+        let view = super::stop_game_keep_server_on_sessions(&manager)
+            .await
+            .expect("stop only the game while keeping the server");
+        assert_eq!(view.instance_id, "__server__");
+        assert!(view.server_only);
+        assert!(view.server_managed);
+        assert_eq!(view.game_pid, None);
+        assert_eq!(view.server_pid, Some(server_pid));
+        assert!(manager.is_server_only_active());
+        assert!(process_listed(server_pid));
+        assert!(process_listed(viewer_pid));
+        wait_until_process_exits(game_pid).await;
+        {
+            let state = manager.lock_state();
+            match &*state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, super::SERVER_ONLY_SESSION_ID);
+                    assert!(launch.server_only());
+                    assert_eq!(launch.console_viewer_pid(), Some(viewer_pid));
+                }
+                _ => panic!("stop game keep server must leave an active standalone session"),
+            }
+        }
+
+        let error = super::stop_game_keep_server_on_sessions(&manager)
+            .await
+            .expect_err("standalone mode has no running game to stop");
+        assert_eq!(error.code, "game_not_running");
+        assert!(process_listed(server_pid));
+        assert!(process_listed(viewer_pid));
+
+        let stopped = stop_active_session(&manager)
+            .await
+            .expect("stopping the restored standalone server");
+        assert!(stopped.server_only);
+        wait_until_process_exits(server_pid).await;
+        wait_until_process_exits(viewer_pid).await;
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn attach_starting_guard_restores_a_running_standalone_server_on_failure() {
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let launch = test_server_only_launch(server);
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Starting("test-instance".to_owned());
+        {
+            let _guard = super::AttachStartingGuard::new(&manager, "test-instance", launch);
+        }
+        {
+            let state = manager.lock_state();
+            match &*state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, super::SERVER_ONLY_SESSION_ID);
+                    assert!(launch.server_only());
+                    assert_eq!(launch.server_pid(), Some(server_pid));
+                }
+                _ => panic!("failed attachment must restore the standalone server slot"),
+            }
+        }
+        assert!(process_listed(server_pid));
+        stop_active_session(&manager)
+            .await
+            .expect("stopping the restored standalone server");
+        wait_until_process_exits(server_pid).await;
         assert!(matches!(&*manager.lock_state(), SessionState::Idle));
     }
 

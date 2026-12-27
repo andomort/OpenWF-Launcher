@@ -11,6 +11,7 @@ use crate::session_service::SessionCommandError;
 const OPENWF_WEBSITE_URL: &str = "https://openwf.io/";
 const OPENWF_DISCORD_INVITE_URL: &str = "https://discord.gg/PNNZ3asUuY";
 const GITHUB_REPOSITORY_URL: &str = "https://github.com/andomort/OpenWF-Launcher";
+const LAUNCHER_GUIDE_URL: &str = "https://github.com/andomort/OpenWF-Launcher/blob/main/GUIDE.md";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum ExternalLinkTarget {
@@ -20,6 +21,8 @@ pub enum ExternalLinkTarget {
     OpenwfDiscord,
     #[serde(rename = "githubRepo")]
     GithubRepo,
+    #[serde(rename = "launcherGuide")]
+    LauncherGuide,
 }
 
 impl ExternalLinkTarget {
@@ -28,6 +31,7 @@ impl ExternalLinkTarget {
             Self::OpenwfWebsite => OPENWF_WEBSITE_URL,
             Self::OpenwfDiscord => OPENWF_DISCORD_INVITE_URL,
             Self::GithubRepo => GITHUB_REPOSITORY_URL,
+            Self::LauncherGuide => LAUNCHER_GUIDE_URL,
         }
     }
 }
@@ -86,7 +90,7 @@ where
     })
 }
 
-/// Open one of the three official community/repository links in the user's
+/// Open one of the four official community/repository/guide links in the user's
 /// default browser. No caller-provided URL or shell text is accepted.
 #[tauri::command]
 pub fn open_external_link(target: ExternalLinkTarget) -> Result<(), SessionCommandError> {
@@ -95,7 +99,9 @@ pub fn open_external_link(target: ExternalLinkTarget) -> Result<(), SessionComma
 
 #[cfg(test)]
 mod tests {
-    use super::{ExternalLinkTarget, GITHUB_REPOSITORY_URL, open_external_link_with};
+    use super::{
+        ExternalLinkTarget, GITHUB_REPOSITORY_URL, LAUNCHER_GUIDE_URL, open_external_link_with,
+    };
     use std::cell::RefCell;
 
     #[test]
@@ -113,6 +119,11 @@ mod tests {
             "https://github.com/andomort/OpenWF-Launcher"
         );
         assert_eq!(ExternalLinkTarget::GithubRepo.url(), GITHUB_REPOSITORY_URL);
+        assert_eq!(
+            ExternalLinkTarget::LauncherGuide.url(),
+            "https://github.com/andomort/OpenWF-Launcher/blob/main/GUIDE.md"
+        );
+        assert_eq!(ExternalLinkTarget::LauncherGuide.url(), LAUNCHER_GUIDE_URL);
     }
 
     #[test]
@@ -121,6 +132,7 @@ mod tests {
             ("openwfWebsite", ExternalLinkTarget::OpenwfWebsite),
             ("openwfDiscord", ExternalLinkTarget::OpenwfDiscord),
             ("githubRepo", ExternalLinkTarget::GithubRepo),
+            ("launcherGuide", ExternalLinkTarget::LauncherGuide),
         ] {
             assert_eq!(
                 serde_json::from_str::<ExternalLinkTarget>(&format!("\"{wire_name}\"")).unwrap(),
@@ -138,6 +150,7 @@ mod tests {
             ExternalLinkTarget::OpenwfWebsite,
             ExternalLinkTarget::OpenwfDiscord,
             ExternalLinkTarget::GithubRepo,
+            ExternalLinkTarget::LauncherGuide,
         ] {
             open_external_link_with(target, |url| {
                 opened.borrow_mut().push(url.to_owned());
@@ -151,6 +164,7 @@ mod tests {
                 "https://openwf.io/",
                 "https://discord.gg/PNNZ3asUuY",
                 "https://github.com/andomort/OpenWF-Launcher",
+                "https://github.com/andomort/OpenWF-Launcher/blob/main/GUIDE.md",
             ]
         );
     }

@@ -3569,9 +3569,11 @@ button.onboarding-step:hover {
   display: grid;
   gap: 10px;
   max-width: 520px;
+  margin-top: 14px;
 }
 
 .config-subsection p.hosting-note,
+.hosting-address p.hosting-note,
 .config-subsection p.remote-server-note {
   margin: 0;
   color: var(--muted);
@@ -3589,7 +3591,7 @@ button.onboarding-step:hover {
 .config-field-grid.remote-server-fields {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   max-width: 560px;
-  margin-top: 0;
+  margin-top: 14px;
 }
 
 .remote-server-fields > .config-field:first-child {
@@ -3598,6 +3600,34 @@ button.onboarding-step:hover {
 
 .config-subsection p.remote-server-note {
   margin-top: 16px;
+}
+
+.multiplayer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.multiplayer-toggle {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.multiplayer-firewall {
+  scroll-margin-top: 16px;
+}
+
+.hosting-nrs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.remote-server-note-inline {
+  margin-top: 8px;
 }
 
 .admin-section {

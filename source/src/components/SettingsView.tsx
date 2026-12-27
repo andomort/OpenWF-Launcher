@@ -11,7 +11,6 @@ import {
   type LauncherPreferences,
   type LauncherUpdateState,
   type LauncherUpdateStatus,
-  type NodeFirewallStatus,
   type PlayerDataStatus,
   type RuntimeSetupStatus,
   type SavedPlayerData,
@@ -19,12 +18,10 @@ import {
   type SizeUnit,
   type SpeedUnit,
   type UpdateRunReceipt,
-  allowNodeInFirewall,
   applyStagedLauncherUpdate,
   backupPlayerData,
   cancelJob,
   checkLauncherUpdate,
-  checkNodeFirewallStatus,
   checkForOpenwfUpdates,
   clearDownloadCache,
   exportSupportReport,
@@ -41,12 +38,10 @@ import {
   restorePlayerData,
   restartAsAdministrator,
   sessionStatus,
-  setAutoStartServer,
   setAutoUpdatePreferences,
   setCachePreferences,
   setDisplayPreferences,
   setLauncherLocation,
-  setKeepServerConsole,
   setLauncherUpdatePreference,
   startFreshPlayerData,
   startLauncherUpdateDownload,
@@ -163,8 +158,6 @@ export function SettingsView({
   const [preferences, setPreferences] = useState<LauncherPreferences | null>(null);
   const [playerData, setPlayerData] = useState<ServerDataStatus | null>(null);
   const [dataStatus, setDataStatus] = useState<PlayerDataStatus | null>(null);
-  const [savingAutoStartServer, setSavingAutoStartServer] = useState(false);
-  const [savingConsole, setSavingConsole] = useState(false);
   const [savingCachePreference, setSavingCachePreference] = useState(false);
   const [savingUpdatePrefs, setSavingUpdatePrefs] = useState(false);
   const [savingUnits, setSavingUnits] = useState(false);
@@ -173,11 +166,6 @@ export function SettingsView({
   const [sessionActive, setSessionActive] = useState(false);
   const [diagnosticsBusy, setDiagnosticsBusy] = useState<"copy" | "save" | null>(null);
   const [diagnosticsNotice, setDiagnosticsNotice] = useState<string | null>(null);
-  const [firewall, setFirewall] = useState<NodeFirewallStatus | null>(null);
-  const [firewallBusy, setFirewallBusy] = useState<"check" | "allow" | null>(null);
-  const [firewallError, setFirewallError] = useState<CommandError | null>(null);
-  const [firewallNotice, setFirewallNotice] = useState<string | null>(null);
-  const firewallInFlightRef = useRef(false);
   const [startingRuntime, setStartingRuntime] = useState(false);
   const [dataActionBusy, setDataActionBusy] = useState(false);
   const [dataDialogError, setDataDialogError] = useState<CommandError | null>(null);
@@ -244,11 +232,6 @@ export function SettingsView({
     if (!active) return;
     void reload();
   }, [active, refreshKey, reload]);
-
-  useEffect(() => {
-    if (!active || settingsSection !== "diagnostics" || runtime?.installed !== true) return;
-    void checkFirewall();
-  }, [active, settingsSection, runtime?.installed]);
 
   useEffect(() => {
     let current = true;
@@ -450,31 +433,6 @@ export function SettingsView({
     cacheStatus?.jobsActive === true ||
     cacheStatus?.sessionActive === true;
 
-  async function changeConsole(enabled: boolean) {
-    setSavingConsole(true);
-    setError(null);
-    try {
-      setPreferences(await setKeepServerConsole(enabled));
-    } catch (caught) {
-      setError(normalizeError(caught));
-    } finally {
-      setSavingConsole(false);
-    }
-  }
-
-  async function changeAutoStartServer(enabled: boolean) {
-    if (!preferences || savingAutoStartServer) return;
-    setSavingAutoStartServer(true);
-    setError(null);
-    try {
-      setPreferences(await setAutoStartServer(enabled));
-    } catch (caught) {
-      setError(normalizeError(caught));
-    } finally {
-      setSavingAutoStartServer(false);
-    }
-  }
-
   async function changeAutoUpdate(field: "server" | "bootstrapper", enabled: boolean) {
     if (!preferences) return;
     setSavingUpdatePrefs(true);
@@ -640,49 +598,6 @@ export function SettingsView({
       setError(normalizeError(caught));
     } finally {
       setDiagnosticsBusy(null);
-    }
-  }
-
-  async function checkFirewall() {
-    if (firewallInFlightRef.current) return;
-    firewallInFlightRef.current = true;
-    setFirewallBusy("check");
-    setFirewallError(null);
-    setFirewallNotice(null);
-    try {
-      setFirewall(await checkNodeFirewallStatus());
-    } catch (caught) {
-      setFirewallError(normalizeError(caught));
-    } finally {
-      firewallInFlightRef.current = false;
-      setFirewallBusy(null);
-    }
-  }
-
-  async function allowFirewall() {
-    if (firewallInFlightRef.current) return;
-    firewallInFlightRef.current = true;
-    setFirewallBusy("allow");
-    setFirewallError(null);
-    setFirewallNotice(null);
-    try {
-      const status = await allowNodeInFirewall();
-      setFirewall(status);
-      setFirewallNotice(
-        status.checked && status.privateAllowed && status.publicAllowed && !status.hasBlockRule
-          ? "Windows Firewall now allows Node.js on Private and Public networks."
-          : "Windows Firewall was updated. Review the status below.",
-      );
-    } catch (caught) {
-      setFirewallError(normalizeError(caught));
-      try {
-        setFirewall(await checkNodeFirewallStatus());
-      } catch {
-        // Keep the last known status when Windows Firewall cannot be queried.
-      }
-    } finally {
-      firewallInFlightRef.current = false;
-      setFirewallBusy(null);
     }
   }
 
@@ -1424,52 +1339,6 @@ export function SettingsView({
 
       {settingsSection === "general" ? (
         <>
-      <section className="settings-section" aria-labelledby="server-launch-setting">
-        <h2 id="server-launch-setting">
-          Local server
-        </h2>
-        <label className="setting-row toggle-row">
-          <span>
-            <strong>
-              Auto-start local SpaceNinjaServer
-            </strong>
-            <span>
-              Start the bundled local SpaceNinjaServer automatically when launching a game. Turn off
-              if you run your own server or connect to a remote server in Client Config.json.
-            </span>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={preferences?.autoStartServer ?? true}
-            disabled={!preferences || savingAutoStartServer}
-            onChange={(event) => void changeAutoStartServer(event.target.checked)}
-          />
-        </label>
-        <label className="setting-row toggle-row">
-          <span>
-            <strong>
-              Show server console
-            </strong>
-            <span>Opens a separate window while you play. Takes effect on the next launch.</span>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            checked={preferences?.keepServerConsoleOpen ?? false}
-            disabled={
-              !preferences || savingConsole || working || preferences.autoStartServer === false
-            }
-            onChange={(event) => void changeConsole(event.target.checked)}
-          />
-        </label>
-        {preferences?.autoStartServer === false ? (
-          <p className="muted">
-            Applies when local SpaceNinjaServer auto-start is enabled.
-          </p>
-        ) : null}
-      </section>
-
       <section className="settings-section" aria-labelledby="units-setting">
         <h2 id="units-setting">
           Units
@@ -1799,97 +1668,6 @@ export function SettingsView({
         {diagnosticsNotice ? (
           <p className="success-text" role="status">
             {diagnosticsNotice}
-          </p>
-        ) : null}
-      </section>
-      <section className="settings-section" aria-labelledby="firewall-setting">
-        <h2 id="firewall-setting">Windows Firewall (Node.js)</h2>
-        <p>
-          Lets friends on your LAN or VPN reach SpaceNinjaServer. Checking is read-only; allowing
-          Node.js asks Windows for administrator permission.
-        </p>
-        <div className="diagnostics-actions">
-          <span className="diagnostics-action">
-            <button
-              type="button"
-              className="button secondary"
-              disabled={runtime?.installed !== true || firewallBusy !== null}
-              onClick={() => void checkFirewall()}
-            >
-              {firewallBusy === "check" ? "Checking…" : "Check firewall"}
-            </button>
-          </span>
-          {firewall &&
-          firewall.runtimeInstalled &&
-          (!firewall.privateAllowed || !firewall.publicAllowed || firewall.hasBlockRule) ? (
-            <span className="diagnostics-action">
-              <button
-                type="button"
-                className="button primary"
-                disabled={firewallBusy !== null}
-                onClick={() => void allowFirewall()}
-              >
-                {firewallBusy === "allow"
-                  ? "Waiting for Windows…"
-                  : "Allow Node.js (Private & Public)"}
-              </button>
-            </span>
-          ) : null}
-        </div>
-        {runtime?.installed !== true ? (
-          <p className="config-help">
-            Install the OpenWF runtime first to check or allow the bundled Node.js executable.
-          </p>
-        ) : null}
-        {firewall ? (
-          <div className="firewall-status" role="status">
-            {firewall.runtimeInstalled && firewall.checked ? (
-              <div className="firewall-profiles" aria-label="Windows Firewall profile status">
-                <span
-                  className={`firewall-profile ${firewall.privateAllowed ? "is-allowed" : "is-blocked"}`}
-                >
-                  <strong>Private</strong>
-                  <span>
-                    {firewall.privateAllowed
-                      ? "Allowed"
-                      : firewall.hasBlockRule
-                        ? "Blocked"
-                        : "Not allowed"}
-                  </span>
-                </span>
-                <span
-                  className={`firewall-profile ${firewall.publicAllowed ? "is-allowed" : "is-blocked"}`}
-                >
-                  <strong>Public</strong>
-                  <span>
-                    {firewall.publicAllowed
-                      ? "Allowed"
-                      : firewall.hasBlockRule
-                        ? "Blocked"
-                        : "Not allowed"}
-                  </span>
-                </span>
-              </div>
-            ) : null}
-            <p className="config-help">{firewall.summary}</p>
-            {firewall.hasBlockRule ? (
-              <p className="firewall-warning" role="alert">
-                An inbound Block rule for this Node.js copy overrides allow rules. Click Allow
-                Node.js to replace it.
-              </p>
-            ) : null}
-          </div>
-        ) : (
-          <p className="config-help">Firewall status has not been checked yet.</p>
-        )}
-        {firewallError ? (
-          <p className="firewall-error" role="alert">
-            {firewallError.message}
-          </p>
-        ) : null}
-        {firewallNotice ? (
-          <p className="success-text" role="status">
-            {firewallNotice}
           </p>
         ) : null}
       </section>
