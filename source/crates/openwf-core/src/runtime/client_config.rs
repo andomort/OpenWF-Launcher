@@ -9,6 +9,8 @@ use thiserror::Error;
 
 /// Default local SpaceNinjaServer HTTP port used by the verified runtime.
 pub const DEFAULT_HTTP_PORT: u16 = 80;
+/// Default local SpaceNinjaServer HTTPS port used by the verified runtime.
+pub const DEFAULT_HTTPS_PORT: u16 = 443;
 
 /// Loopback-only service endpoints written into the Bootstrapper config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +95,13 @@ const DEFAULT_AUTO_START_SCRIPT: &str = "samples/Chat Commands.pluto";
 /// hash is preserved as an unknown/manual key and is never read into the view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientQuickSettings {
+    /// Server host passed to the Bootstrapper for external-server launches.
+    /// Missing values use the documented loopback default.
+    pub server_host: String,
+    /// Server HTTP port for external-server launches.
+    pub http_port: u16,
+    /// Server HTTPS port for external-server launches.
+    pub https_port: u16,
     pub fallback_language: String,
     #[serde(rename = "fallback_languageVO")]
     pub fallback_language_vo: String,
@@ -114,6 +123,9 @@ pub struct ClientQuickSettings {
 impl Default for ClientQuickSettings {
     fn default() -> Self {
         Self {
+            server_host: "127.0.0.1".to_owned(),
+            http_port: DEFAULT_HTTP_PORT,
+            https_port: DEFAULT_HTTPS_PORT,
             fallback_language: "en".to_owned(),
             fallback_language_vo: "en".to_owned(),
             fallback_graphics_driver: "dx11".to_owned(),
@@ -131,6 +143,10 @@ impl Default for ClientQuickSettings {
 impl ClientQuickSettings {
     /// Normalize and validate values before they are written to disk.
     pub fn normalized(mut self) -> Result<Self, ClientConfigError> {
+        self.server_host = normalize_quick_server_host(&self.server_host)?;
+        if self.http_port == 0 || self.https_port == 0 || self.http_port == self.https_port {
+            return Err(ClientConfigError::InvalidPorts);
+        }
         self.fallback_language = normalize_language("fallback_language", &self.fallback_language)?;
         self.fallback_language_vo =
             normalize_language("fallback_languageVO", &self.fallback_language_vo)?;
@@ -166,6 +182,41 @@ impl ClientQuickSettings {
         self.autologin_email = self.autologin_email.trim().to_ascii_lowercase();
         Ok(self)
     }
+}
+
+fn strip_leading_scheme(value: &str) -> &str {
+    for scheme in ["https://", "http://"] {
+        if value
+            .get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        {
+            return &value[scheme.len()..];
+        }
+    }
+    value
+}
+
+/// Normalize the quick-setting server host. A pasted `http://` or `https://`
+/// prefix and trailing slashes are removed, an empty value falls back to
+/// loopback, and anything that is not a plain host name or IP is rejected.
+fn normalize_quick_server_host(value: &str) -> Result<String, ClientConfigError> {
+    let trimmed = value.trim();
+    let without_scheme = strip_leading_scheme(trimmed);
+    let host = without_scheme.trim_end_matches('/');
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    if !host.is_ascii()
+        || host.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '"' | '\'' | '/' | '\\' | ':' | '@' | '?' | '#')
+        })
+    {
+        return Err(ClientConfigError::InvalidSetting(
+            "server_host must be a host name or IP address without a scheme, path, port, quotes, whitespace, or control characters."
+                .to_owned(),
+        ));
+    }
+    Ok(host.to_owned())
 }
 
 fn normalize_language(key: &str, value: &str) -> Result<String, ClientConfigError> {
@@ -230,6 +281,25 @@ fn read_optional_bool(
     }
 }
 
+fn read_optional_port(
+    object: &Map<String, Value>,
+    key: &str,
+    default: u16,
+) -> Result<u16, ClientConfigError> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(|| {
+                ClientConfigError::InvalidSetting(format!(
+                    "{key} must be a whole number from 1 to 65535."
+                ))
+            }),
+    }
+}
+
 /// Read the common settings without changing the source JSON. Missing fields
 /// use the Bootstrapper's documented or source-confirmed defaults.
 pub fn read_client_quick_settings(
@@ -254,6 +324,9 @@ pub fn read_client_quick_settings(
         })?,
     };
     ClientQuickSettings {
+        server_host: read_optional_string(&object, "server_host", "127.0.0.1")?,
+        http_port: read_optional_port(&object, "http_port", DEFAULT_HTTP_PORT)?,
+        https_port: read_optional_port(&object, "https_port", DEFAULT_HTTPS_PORT)?,
         fallback_language: read_optional_string(&object, "fallback_language", "en")?,
         fallback_language_vo: read_optional_string(&object, "fallback_languageVO", "en")?,
         fallback_graphics_driver: read_optional_string(&object, "fallback_graphicsDriver", "dx11")?,
@@ -807,6 +880,173 @@ mod tests {
         assert!(read_client_quick_settings(Some(b"{not json")).is_err());
         desired.fov_override = 226.5;
         assert!(merge_client_quick_settings(Some(original), &desired).is_err());
+    }
+
+    #[test]
+    fn quick_settings_server_host_normalizes_scheme_slashes_and_empty_default() {
+        use super::ClientQuickSettings;
+
+        let defaults = ClientQuickSettings::default();
+        assert_eq!(defaults.server_host, "127.0.0.1");
+        assert_eq!(defaults.http_port, 80);
+        assert_eq!(defaults.https_port, 443);
+
+        for (input, expected) in [
+            ("26.1.2.3", "26.1.2.3"),
+            ("  http://26.1.2.3  ", "26.1.2.3"),
+            ("HTTP://26.1.2.3///", "26.1.2.3"),
+            ("https://play.example.test/", "play.example.test"),
+            ("HtTpS://Play.Example.Test///", "Play.Example.Test"),
+            ("localhost", "localhost"),
+            ("http://localhost/", "localhost"),
+            ("", "127.0.0.1"),
+            ("   ", "127.0.0.1"),
+            ("http://", "127.0.0.1"),
+            ("https:///", "127.0.0.1"),
+        ] {
+            let settings = ClientQuickSettings {
+                server_host: input.to_owned(),
+                ..ClientQuickSettings::default()
+            }
+            .normalized()
+            .unwrap_or_else(|error| panic!("rejected {input:?}: {error}"));
+            assert_eq!(settings.server_host, expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn quick_settings_server_host_rejects_unsafe_or_embedded_values() {
+        use super::ClientQuickSettings;
+
+        for input in [
+            "bad host",
+            "bad\thost",
+            "bad\nhost",
+            "bad\rhost",
+            "bad\u{7f}host",
+            "bad\"host",
+            "bad'host",
+            "host/path",
+            "host\\path",
+            "http://host/path/",
+            "host:8080",
+            "https://host:8080/",
+            "user@host",
+            "host?query",
+            "host#fragment",
+            "münich.example",
+        ] {
+            let result = ClientQuickSettings {
+                server_host: input.to_owned(),
+                ..ClientQuickSettings::default()
+            }
+            .normalized();
+            assert!(result.is_err(), "accepted unsafe server_host {input:?}");
+        }
+    }
+
+    #[test]
+    fn quick_settings_ports_must_be_nonzero_and_distinct_on_read_and_normalize() {
+        use super::{ClientQuickSettings, read_client_quick_settings};
+
+        for (http_port, https_port) in [(0, 443), (80, 0), (0, 0), (8080, 8080)] {
+            let result = ClientQuickSettings {
+                http_port,
+                https_port,
+                ..ClientQuickSettings::default()
+            }
+            .normalized();
+            assert!(
+                result.is_err(),
+                "accepted invalid port pair {http_port}/{https_port}"
+            );
+        }
+        let custom = ClientQuickSettings {
+            http_port: 18080,
+            https_port: 18443,
+            ..ClientQuickSettings::default()
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!((custom.http_port, custom.https_port), (18080, 18443));
+
+        assert_eq!(
+            read_client_quick_settings(None).unwrap().http_port,
+            super::DEFAULT_HTTP_PORT
+        );
+        assert_eq!(
+            read_client_quick_settings(None).unwrap().https_port,
+            super::DEFAULT_HTTPS_PORT
+        );
+        for invalid in [
+            r#"{"http_port":0}"#,
+            r#"{"http_port":65536}"#,
+            r#"{"http_port":"80"}"#,
+            r#"{"https_port":0}"#,
+            r#"{"https_port":65536}"#,
+            r#"{"http_port":8080,"https_port":8080}"#,
+        ] {
+            assert!(
+                read_client_quick_settings(Some(invalid.as_bytes())).is_err(),
+                "accepted invalid config {invalid}"
+            );
+        }
+        let read = read_client_quick_settings(Some(
+            br#"{"server_host":"http://26.1.2.3/","http_port":18080,"https_port":18443}"#,
+        ))
+        .unwrap();
+        assert_eq!(read.server_host, "26.1.2.3");
+        assert_eq!(read.http_port, 18080);
+        assert_eq!(read.https_port, 18443);
+    }
+
+    #[test]
+    fn quick_settings_no_op_never_writes_default_server_fields_or_rewrites_remote_config() {
+        use super::{merge_client_quick_settings, read_client_quick_settings};
+
+        let solo =
+            br#"{"fallback_language":"en","manual_note":"keep","autologin_password":"keep-hash"}"#;
+        let solo_settings = read_client_quick_settings(Some(solo)).unwrap();
+        let unchanged = merge_client_quick_settings(Some(solo), &solo_settings).unwrap();
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.bytes, solo);
+
+        let mut edited = solo_settings;
+        edited.fov_override = 90.0;
+        let changed = merge_client_quick_settings(Some(solo), &edited).unwrap();
+        assert!(changed.changed);
+        let value: serde_json::Value = serde_json::from_slice(&changed.bytes).unwrap();
+        assert_eq!(value["fov_override"], 90.0);
+        assert_eq!(value["manual_note"], "keep");
+        assert_eq!(value["autologin_password"], "keep-hash");
+        assert!(value.get("server_host").is_none());
+        assert!(value.get("http_port").is_none());
+        assert!(value.get("https_port").is_none());
+
+        let remote = br#"{"server_host":"26.1.2.3","http_port":18080,"https_port":18443,"fallback_language":"en","manual_note":"keep","autologin_password":"keep-hash","auto_start_scripts":["Manual.lua"]}"#;
+        let remote_settings = read_client_quick_settings(Some(remote)).unwrap();
+        assert_eq!(remote_settings.server_host, "26.1.2.3");
+        assert_eq!(remote_settings.http_port, 18080);
+        assert_eq!(remote_settings.https_port, 18443);
+        let untouched = merge_client_quick_settings(Some(remote), &remote_settings).unwrap();
+        assert!(!untouched.changed);
+        assert_eq!(untouched.bytes, remote);
+
+        let mut moved = remote_settings;
+        moved.server_host = "HTTPS://26.2.2.2///".to_owned();
+        moved.https_port = 18444;
+        let merged = merge_client_quick_settings(Some(remote), &moved).unwrap();
+        assert!(merged.changed);
+        let value: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
+        assert_eq!(value["server_host"], "26.2.2.2");
+        assert_eq!(value["http_port"], 18080);
+        assert_eq!(value["https_port"], 18444);
+        assert_eq!(value["manual_note"], "keep");
+        assert_eq!(value["autologin_password"], "keep-hash");
+        assert_eq!(
+            value["auto_start_scripts"],
+            serde_json::json!(["Manual.lua"])
+        );
     }
 
     #[test]

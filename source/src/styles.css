@@ -1022,6 +1022,49 @@ p {
   gap: 10px;
 }
 
+.server-only-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  margin-bottom: 12px;
+  padding: 15px 18px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--cyan);
+  border-radius: var(--radius);
+}
+
+.server-only-info {
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.server-only-info h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.server-only-info p {
+  margin: 4px 0 0;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.server-only-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
 .game-row {
   position: relative;
   display: flex;
@@ -2832,6 +2875,78 @@ button.onboarding-step:hover {
   margin: 10px 0 0;
 }
 
+.firewall-status {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.firewall-profiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.firewall-profile {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.firewall-profile strong {
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.firewall-profile > span {
+  color: var(--text-soft);
+}
+
+.firewall-profile.is-allowed {
+  background: var(--success-soft);
+  border-color: rgba(94, 201, 154, 0.3);
+}
+
+.firewall-profile.is-allowed > span {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.firewall-profile.is-blocked {
+  background: var(--danger-soft);
+  border-color: rgba(224, 108, 117, 0.34);
+}
+
+.firewall-profile.is-blocked > span {
+  color: var(--danger-light);
+  font-weight: 600;
+}
+
+.firewall-warning,
+.firewall-error {
+  margin: 0;
+  padding: 8px 10px;
+  color: var(--text-soft);
+  border-left: 2px solid var(--warning);
+  background: var(--warning-soft);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.firewall-error {
+  margin-top: 12px;
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+}
+
 .setting-row {
   display: flex;
   align-items: center;
@@ -3440,6 +3555,49 @@ button.onboarding-step:hover {
 
 .config-subsection > .button {
   justify-self: start;
+}
+
+.hosting-section {
+  gap: 10px;
+}
+
+.hosting-section .toggle-row {
+  padding: 2px 0;
+}
+
+.hosting-address {
+  display: grid;
+  gap: 10px;
+  max-width: 520px;
+}
+
+.config-subsection p.hosting-note,
+.config-subsection p.remote-server-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.hosting-note code {
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 0.95em;
+  overflow-wrap: anywhere;
+}
+
+.config-field-grid.remote-server-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: 560px;
+  margin-top: 0;
+}
+
+.remote-server-fields > .config-field:first-child {
+  grid-column: 1 / -1;
+}
+
+.config-subsection p.remote-server-note {
+  margin-top: 16px;
 }
 
 .admin-section {

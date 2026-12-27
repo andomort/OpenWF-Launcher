@@ -426,6 +426,11 @@ fn runtime_and_updates_section(root: &Path) -> String {
         output.push_str(&line);
         output.push('\n');
     }
+    let firewall = crate::firewall::check_node_firewall_status_for_root(root);
+    output.push_str(&format!(
+        "Node.js firewall: {}\n",
+        firewall.summary.replace(['\r', '\n'], " ")
+    ));
     match verify_runtime(root) {
         Ok(manifest) => {
             output.push_str("Runtime integrity: verified\n");
@@ -850,6 +855,12 @@ mod tests {
         assert!(
             report.contains("Windows runtime prerequisite"),
             "support report must include installed-build Windows runtime scan results"
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("Node.js firewall: ")),
+            "support report must include the read-only Node.js firewall summary"
         );
         assert!(report.contains(
             "Note: older log lines may show a previous folder path if the launcher root was moved."

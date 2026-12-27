@@ -37,6 +37,7 @@ import {
   removeInstalled,
   restartAsAdministrator,
   sessionStatus,
+  startServerOnly,
   startInstall,
   startPrepare,
   stopSession,
@@ -546,10 +547,34 @@ export function PlayView({
   }
 
   function stop() {
+    const wasServerOnly = session.session?.serverOnly === true;
     return runAction("stop", async () => {
       await stopSession();
       setSession({ running: false, session: null });
+      if (wasServerOnly) setNotice("SpaceNinjaServer stopped.");
       await reload();
+    });
+  }
+
+  function startStandaloneServer() {
+    setError(null);
+    setNotice(null);
+    return runAction("start-server-only", async () => {
+      try {
+        const next = await startServerOnly();
+        setSession({ running: true, session: next });
+        setNotice("SpaceNinjaServer is running without a game client.");
+      } catch (caught) {
+        const failure = normalizeError(caught);
+        if (failure.code === "vc_redist_missing") {
+          try {
+            setPrerequisiteStatus(await checkWindowsPrerequisites());
+          } catch {
+            await reload();
+          }
+        }
+        throw caught;
+      }
     });
   }
 
@@ -985,6 +1010,20 @@ export function PlayView({
         <div className="section-heading">
           <h2 id="installed-heading">Installed</h2>
           <div className="heading-actions">
+            {loaded &&
+            runtimeReady &&
+            !session.running &&
+            job?.status !== "running" &&
+            !installingPrerequisites ? (
+              <button
+                type="button"
+                className="button secondary compact"
+                disabled={working}
+                onClick={() => void startStandaloneServer()}
+              >
+                {busyId === "start-server-only" ? "Starting server…" : "Start server only"}
+              </button>
+            ) : null}
             {loaded && games.length > 0 ? (
               <button type="button" className="button secondary compact" onClick={onOpenVersions}>
                 Browse versions
@@ -992,6 +1031,36 @@ export function PlayView({
             ) : null}
           </div>
         </div>
+
+        {session.running && session.session?.serverOnly === true ? (
+          <div className="server-only-card" role="status">
+            <div className="server-only-info">
+              <h3>SpaceNinjaServer · Running (server only)</h3>
+              <p>
+                Friends can connect using your host address. Stop the standalone server before
+                playing a game from this PC.
+              </p>
+            </div>
+            <div className="server-only-actions">
+              <button
+                type="button"
+                className="button secondary"
+                disabled={webUiBusy !== null}
+                onClick={() => void openWebUi("server")}
+              >
+                {webUiBusy === "server" ? "Opening…" : "Server WebUI"}
+              </button>
+              <button
+                type="button"
+                className="button danger-secondary"
+                disabled={working || webUiBusy !== null}
+                onClick={() => void stop()}
+              >
+                {busyId === "stop" ? "Stopping…" : "Stop server"}
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {!loaded ? (
           <div className="empty-panel" role="status">
@@ -1030,6 +1099,8 @@ export function PlayView({
               const runningHere = session.running && session.session?.instanceId === instance.id;
               const runningWithoutManagedServer =
                 runningHere && session.session?.serverManaged === false;
+              const standaloneServerRunning =
+                session.running && session.session?.serverOnly === true;
               const healthy = instance.integrityStatus === "ok";
               const updateTitle = catalogTitles.get(instance.catalogId);
               const duplicateVersion = (versionCounts.get(instance.version) ?? 1) > 1;
@@ -1053,6 +1124,8 @@ export function PlayView({
                 playTitle = "Finish setting up OpenWF first";
               } else if (!healthy) {
                 playTitle = "Verify or reinstall this build first";
+              } else if (standaloneServerRunning) {
+                playTitle = "Stop the standalone server first";
               } else if (session.running) {
                 playTitle = "Stop the current session first";
               } else if (working) {
@@ -1090,6 +1163,9 @@ export function PlayView({
               } else if (!launchRuntimeReady) {
                 gameStateLabel = "Setup required";
                 gameStateClass = "is-attention";
+              } else if (standaloneServerRunning) {
+                gameStateLabel = "Server running";
+                gameStateClass = "is-muted";
               } else if (session.running) {
                 gameStateLabel = "Busy";
                 gameStateClass = "is-muted";

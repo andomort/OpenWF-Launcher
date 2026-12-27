@@ -47,13 +47,19 @@ interface ServerForm {
   autoCreateAccount: boolean;
   httpPort: string;
   httpsPort: string;
+  bindAddress: string;
+  myAddress: string;
   chatEnabled: boolean;
   hubEnabled: boolean;
   administratorNames: string[];
   nrsMode: NrsMode;
 }
 
-type ClientForm = Omit<ClientQuickSettings, "fov_override"> & { fov_override: string };
+type ClientForm = Omit<ClientQuickSettings, "fov_override" | "http_port" | "https_port"> & {
+  fov_override: string;
+  http_port: string;
+  https_port: string;
+};
 type ConfigSection = "server" | "services" | "client";
 
 const GRAPHICS_DRIVERS = [
@@ -76,6 +82,8 @@ function serverFormFrom(view: ServerSettingsView): ServerForm {
     autoCreateAccount: view.autoCreateAccount,
     httpPort: String(view.httpPort),
     httpsPort: String(view.httpsPort),
+    bindAddress: view.bindAddress,
+    myAddress: view.myAddress,
     chatEnabled: view.chatEnabled,
     hubEnabled: view.hubEnabled,
     administratorNames: [...view.administratorNames],
@@ -99,7 +107,21 @@ function clientFormFrom(
     fallback_languageVO: restrictedChoice(settings.fallback_languageVO, supportedLanguages),
     fallback_graphicsDriver: restrictedChoice(settings.fallback_graphicsDriver, supportedDrivers),
     fov_override: String(settings.fov_override),
+    http_port: String(settings.http_port),
+    https_port: String(settings.https_port),
   };
+}
+
+function displayHostAddress(value: string): string {
+  let host = value.trim();
+  for (const scheme of ["https://", "http://"]) {
+    if (host.toLowerCase().startsWith(scheme)) {
+      host = host.slice(scheme.length);
+      break;
+    }
+  }
+  host = host.replace(/\/+$/, "");
+  return host || "localhost";
 }
 
 function isServerFormDirty(form: ServerForm | null, saved: ServerSettingsView | null): boolean {
@@ -147,10 +169,45 @@ function parseServerForm(form: ServerForm): ServerSettingsUpdate | string {
     autoCreateAccount: form.autoCreateAccount,
     httpPort: http,
     httpsPort: https,
+    bindAddress: form.bindAddress,
+    myAddress: form.myAddress,
     chatEnabled: form.chatEnabled,
     hubEnabled: form.hubEnabled,
     administratorNames: [...form.administratorNames],
     nrsMode: form.nrsMode,
+  };
+}
+
+function parseClientForm(form: ClientForm): ClientQuickSettings | string {
+  const fovText = form.fov_override.trim();
+  const fov = Number(fovText);
+  if (!fovText || !Number.isFinite(fov) || (fov !== 0 && (fov < 1 || fov > 226))) {
+    return "FOV override must be 0 (off) or a number from 1 to 226.";
+  }
+  const httpText = form.http_port.trim();
+  const httpsText = form.https_port.trim();
+  const httpPort = Number(httpText);
+  const httpsPort = Number(httpsText);
+  if (
+    !/^\d+$/.test(httpText) ||
+    !/^\d+$/.test(httpsText) ||
+    !Number.isInteger(httpPort) ||
+    !Number.isInteger(httpsPort) ||
+    httpPort < 1 ||
+    httpPort > 65535 ||
+    httpsPort < 1 ||
+    httpsPort > 65535
+  ) {
+    return "HTTP and HTTPS ports must be whole numbers from 1 to 65535.";
+  }
+  if (httpPort === httpsPort) {
+    return "Choose different HTTP and HTTPS ports.";
+  }
+  return {
+    ...form,
+    fov_override: fov,
+    http_port: httpPort,
+    https_port: httpsPort,
   };
 }
 
@@ -524,15 +581,22 @@ export function ConfigView({
     setNotice(null);
     try {
       const saved = await saveServerSettings(parsed);
+      const bindingChanged =
+        parsed.httpPort !== serverSaved.httpPort || parsed.httpsPort !== serverSaved.httpsPort;
+      const bindAddressChanged = saved.bindAddress !== serverSaved.bindAddress;
       setServerSaved(saved);
       setServerForm(serverFormFrom(saved));
       setPorts(await checkServerPorts());
       setNotice(
-        parsed.httpPort !== serverSaved.httpPort || parsed.httpsPort !== serverSaved.httpsPort
-          ? "Server settings saved. Future launches will use the new ports."
-          : sessionActive
-            ? "Server settings saved. SpaceNinjaServer reloads general settings and WebUI administrators live; chat/hub services and NRS changes apply on the next launch."
-            : "Server settings saved.",
+        bindingChanged && bindAddressChanged
+          ? "Server settings saved. Future launches will use the new ports, and the new bind address applies the next time SpaceNinjaServer starts."
+          : bindingChanged
+            ? "Server settings saved. Future launches will use the new ports."
+            : bindAddressChanged
+              ? "Server settings saved. The new bind address applies the next time SpaceNinjaServer starts."
+              : sessionActive
+                ? "Server settings saved. SpaceNinjaServer reloads general settings and WebUI administrators live; chat/hub services and NRS changes apply on the next launch."
+                : "Server settings saved.",
       );
       onDataChanged();
     } catch (caught) {
@@ -635,13 +699,12 @@ export function ConfigView({
     event.preventDefault();
     if (!selectedId || !clientForm || !clientSaved || clientLoadedId !== selectedId) return;
     const targetId = selectedId;
-    const fovText = clientForm.fov_override.trim();
-    const fov = Number(fovText);
-    if (!fovText || !Number.isFinite(fov) || (fov !== 0 && (fov < 1 || fov > 226))) {
+    const parsed = parseClientForm(clientForm);
+    if (typeof parsed === "string") {
       setNotice(null);
       setError({
         code: "invalid_client_config",
-        message: "FOV override must be 0 (off) or a number from 1 to 226.",
+        message: parsed,
         detail: null,
         retryable: false,
       });
@@ -651,7 +714,7 @@ export function ConfigView({
     setError(null);
     setNotice(null);
     try {
-      const result = await saveClientSettings(targetId, { ...clientForm, fov_override: fov });
+      const result = await saveClientSettings(targetId, parsed);
       setClientSaved(result.settings);
       setClientForm(clientFormFrom(result.settings, supportedLanguages, supportedDrivers));
       clientLoadedIdRef.current = targetId;
@@ -810,6 +873,75 @@ export function ConfigView({
                   onChange={(event) => patchServer({ autoCreateAccount: event.target.checked })}
                 />
               </label>
+            </div>
+
+            <div className="config-subsection hosting-section">
+              <div className="config-subsection-heading">
+                <div>
+                  <h3>
+                    Multiplayer / Hosting
+                  </h3>
+                  <p>
+                    Let friends connect over your LAN or VPN. Bind address changes apply the next
+                    time SpaceNinjaServer starts.
+                  </p>
+                </div>
+              </div>
+              <label className="setting-row toggle-row">
+                <span>
+                  <strong>
+                    Allow LAN / VPN connections
+                  </strong>
+                  <span>
+                    {serverForm.bindAddress === "0.0.0.0"
+                      ? "SpaceNinjaServer listens on all network interfaces."
+                      : serverForm.bindAddress === "127.0.0.1"
+                        ? "Only this PC can connect to SpaceNinjaServer."
+                        : `Using custom bind address ${serverForm.bindAddress} from config.json. Toggling replaces it.`}
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={serverForm.bindAddress !== "127.0.0.1"}
+                  disabled={serverLocked}
+                  onChange={(event) =>
+                    patchServer({
+                      bindAddress: event.target.checked ? "0.0.0.0" : "127.0.0.1",
+                    })
+                  }
+                />
+              </label>
+              {serverForm.bindAddress !== "127.0.0.1" ? (
+                <div className="hosting-address">
+                  <div className="config-field">
+                    <label htmlFor="sns-my-address">
+                      Host address (myAddress)
+                    </label>
+                    <input
+                      id="sns-my-address"
+                      type="text"
+                      spellCheck={false}
+                      autoComplete="off"
+                      placeholder="e.g. 26.x.x.x (Radmin / Tailscale / LAN IP)"
+                      value={serverForm.myAddress}
+                      disabled={serverLocked}
+                      onChange={(event) => patchServer({ myAddress: event.target.value })}
+                    />
+                    <span className="config-help">
+                      Use your LAN, Radmin VPN, or Tailscale IP. A leading http:// or https:// is
+                      stripped automatically on save.
+                    </span>
+                  </div>
+                  <p className="hosting-note">
+                    Friends enter <code>{displayHostAddress(serverForm.myAddress)}</code> in
+                    Server address (browser test:{" "}
+                    <code>{`http://${displayHostAddress(serverForm.myAddress)}${serverForm.httpPort === "80" ? "" : `:${serverForm.httpPort}`}`}</code>). Make sure
+                    NRS is set under Services &amp; NRS and Node.js is allowed in Settings &gt;
+                    Diagnostics &gt; Windows Firewall.
+                  </p>
+                </div>
+              ) : null}
             </div>
 
             <div className="config-subsection admin-section">
@@ -1001,7 +1133,8 @@ export function ConfigView({
               <h2 id="optional-services">Services, NRS &amp; stripped assets</h2>
             </div>
             <p>
-              Optional services run alongside SpaceNinjaServer. No router or firewall changes are made.
+              Optional services run alongside SpaceNinjaServer. No router or port-forwarding
+              changes are made.
             </p>
 
             <div className="service-list">
@@ -1237,6 +1370,78 @@ export function ConfigView({
                     This build includes only: {restrictedBuildLabel}.
                   </p>
                 ) : null}
+
+                {!autoStartServer ? (
+                  <div className="config-subsection remote-server-section">
+                    <div className="config-subsection-heading">
+                      <div>
+                        <h3>External server</h3>
+                        <p>
+                          This build connects to a remote server because Auto-start local
+                          SpaceNinjaServer is off in Settings.
+                        </p>
+                      </div>
+                    </div>
+                    {clientLoadedId === selectedId && clientForm && clientSaved ? (
+                      <div className="config-field-grid remote-server-fields">
+                        <div className="config-field">
+                          <label htmlFor="bootstrapper-server-host">
+                            Server address (server_host)
+                          </label>
+                          <input
+                            id="bootstrapper-server-host"
+                            type="text"
+                            spellCheck={false}
+                            autoComplete="off"
+                            placeholder="e.g. 26.x.x.x or 127.0.0.1"
+                            value={clientForm.server_host}
+                            disabled={clientBusy}
+                            onChange={(event) => patchClient({ server_host: event.target.value })}
+                          />
+                          <span className="config-help">
+                            Enter the host&apos;s IP or host name. http:// or https:// is stripped
+                            automatically.
+                          </span>
+                        </div>
+                        <div className="config-field">
+                          <label htmlFor="bootstrapper-http-port">
+                            HTTP port
+                          </label>
+                          <input
+                            id="bootstrapper-http-port"
+                            type="text"
+                            inputMode="numeric"
+                            value={clientForm.http_port}
+                            disabled={clientBusy}
+                            onChange={(event) => patchClient({ http_port: event.target.value })}
+                          />
+                        </div>
+                        <div className="config-field">
+                          <label htmlFor="bootstrapper-https-port">
+                            HTTPS port
+                          </label>
+                          <input
+                            id="bootstrapper-https-port"
+                            type="text"
+                            inputMode="numeric"
+                            value={clientForm.https_port}
+                            disabled={clientBusy}
+                            onChange={(event) => patchClient({ https_port: event.target.value })}
+                          />
+                          <span className="config-help">
+                            Match the host&apos;s ports. Defaults: HTTP 80, HTTPS 443.
+                          </span>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  <p className="muted config-help remote-server-note">
+                    {
+                      "Local launches automatically connect to 127.0.0.1 on SpaceNinjaServer's configured ports. Turn off Auto-start local SpaceNinjaServer in Settings to connect to a remote server."
+                    }
+                  </p>
+                )}
 
                 {clientLoadedId !== selectedId || !clientForm || !clientSaved ? (
                   <p className="config-help" role="status">

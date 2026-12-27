@@ -184,9 +184,12 @@ export interface InstalledVerification {
 
 export interface SessionView {
   instanceId: string;
-  gamePid: number;
+  /** Null for a standalone server-only session. */
+  gamePid: number | null;
   /** False when the game is using an external server configured in Client Config.json. */
   serverManaged?: boolean;
+  /** True when the session runs SpaceNinjaServer without a game client. */
+  serverOnly?: boolean;
   serverPid: number | null;
   /** Active SpaceNinjaServer loopback HTTP port for this session. */
   httpPort: number | null;
@@ -326,6 +329,11 @@ export function launchInstance(
   });
 }
 
+/** Start only the bundled SpaceNinjaServer, without launching a game. */
+export function startServerOnly(): Promise<SessionView> {
+  return invoke<SessionView>("start_server_only");
+}
+
 export interface ToolsBundleReceipt {
   id: string;
   label: string;
@@ -366,6 +374,8 @@ export interface ServerSettingsView {
   autoCreateAccount: boolean;
   httpPort: number;
   httpsPort: number;
+  bindAddress: string;
+  myAddress: string;
   chatEnabled: boolean;
   hubEnabled: boolean;
   administratorNames: string[];
@@ -379,6 +389,8 @@ export interface ServerSettingsUpdate {
   autoCreateAccount: boolean;
   httpPort: number;
   httpsPort: number;
+  bindAddress: string;
+  myAddress: string;
   chatEnabled: boolean;
   hubEnabled: boolean;
   administratorNames: string[];
@@ -405,6 +417,9 @@ export interface ServerPortCheck {
 }
 
 export interface ClientQuickSettings {
+  server_host: string;
+  http_port: number;
+  https_port: number;
   fallback_language: string;
   fallback_languageVO: string;
   fallback_graphicsDriver: string;
@@ -1317,6 +1332,26 @@ export function getSupportReport(): Promise<string> {
 /** Show a native .txt Save dialog. Resolves to null when the user cancels. */
 export function exportSupportReport(): Promise<string | null> {
   return invoke<string | null>("export_support_report");
+}
+
+export interface NodeFirewallStatus {
+  runtimeInstalled: boolean;
+  nodePath: string;
+  privateAllowed: boolean;
+  publicAllowed: boolean;
+  hasBlockRule: boolean;
+  checked: boolean;
+  summary: string;
+}
+
+/** Read-only Windows Firewall check for the bundled node.exe (no UAC prompt). */
+export function checkNodeFirewallStatus(): Promise<NodeFirewallStatus> {
+  return invoke<NodeFirewallStatus>("check_node_firewall_status");
+}
+
+/** Elevate once to replace inbound Node.js rules with a Private/Public allow rule. */
+export function allowNodeInFirewall(): Promise<NodeFirewallStatus> {
+  return invoke<NodeFirewallStatus>("allow_node_in_firewall");
 }
 
 /** Capped UI error payload appended to the event-only runtime log. */

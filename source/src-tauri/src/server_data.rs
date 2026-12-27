@@ -61,6 +61,8 @@ pub struct ServerSettingsView {
     pub auto_create_account: bool,
     pub http_port: u16,
     pub https_port: u16,
+    pub bind_address: String,
+    pub my_address: String,
     pub chat_enabled: bool,
     pub hub_enabled: bool,
     pub administrator_names: Vec<String>,
@@ -77,6 +79,8 @@ pub struct ServerSettingsUpdate {
     pub auto_create_account: bool,
     pub http_port: u16,
     pub https_port: u16,
+    pub bind_address: String,
+    pub my_address: String,
     pub chat_enabled: bool,
     pub hub_enabled: bool,
     pub administrator_names: Vec<String>,
@@ -435,6 +439,75 @@ fn read_bool_setting(
     }
 }
 
+fn read_string_setting(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: &str,
+) -> Result<String, ServerDataError> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default.to_owned()),
+        Some(serde_json::Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(ServerDataError::Config(format!(
+            "ServerData config {key} must be a string"
+        ))),
+    }
+}
+
+fn strip_leading_scheme(value: &str) -> &str {
+    for scheme in ["https://", "http://"] {
+        if value
+            .get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        {
+            return &value[scheme.len()..];
+        }
+    }
+    value
+}
+
+/// Normalize the host address shared with friends. The value is a plain host
+/// name or IP: pasted URL schemes and trailing slashes are removed, empty falls
+/// back to `localhost`, and anything still carrying a path, port, quote,
+/// whitespace character, or control character is rejected.
+fn normalize_my_address(value: &str) -> Result<String, ServerDataError> {
+    let trimmed = value.trim();
+    let without_scheme = strip_leading_scheme(trimmed);
+    let host = without_scheme.trim_end_matches('/');
+    let host = if host.is_empty() { "localhost" } else { host };
+    if !host.is_ascii()
+        || host.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || !(character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
+        })
+    {
+        return Err(ServerDataError::Config(
+            "myAddress must be a host name or IP address without a scheme, path, port, quotes, spaces, or control characters."
+                .to_owned(),
+        ));
+    }
+    Ok(host.to_owned())
+}
+
+/// Validate the bind address. Loopback, wildcard, and custom ASCII host/IP
+/// values are accepted so an existing manual bind address survives saves.
+fn validate_bind_address(value: &str) -> Result<(), ServerDataError> {
+    if value.is_empty()
+        || !value.is_ascii()
+        || value.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_ascii_control()
+                || matches!(character, '"' | '\'' | '/' | '\\')
+        })
+    {
+        return Err(ServerDataError::Config(
+            "bindAddress must be a non-empty ASCII host name or IP address without spaces, quotes, slashes, or control characters."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn read_optional_executable(
     object: &serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -578,6 +651,8 @@ fn parse_server_settings(
         auto_create_account: read_bool_setting(object, "autoCreateAccount", true)?,
         http_port: configured_port(object, "httpPort", DEFAULT_HTTP_PORT)?,
         https_port: configured_port(object, "httpsPort", DEFAULT_HTTPS_PORT)?,
+        bind_address: read_string_setting(object, "bindAddress", "127.0.0.1")?,
+        my_address: read_string_setting(object, "myAddress", "localhost")?,
         chat_enabled: read_optional_executable(object, "ircExecutable")?,
         hub_enabled: read_optional_executable(object, "hubExecutable")?,
         administrator_names: read_administrator_names(object)?,
@@ -676,6 +751,8 @@ pub fn save_server_settings(
 ) -> Result<(ServerSettingsView, bool), ServerDataError> {
     let _guard = lock_server_config();
     validate_server_ports(desired.http_port, desired.https_port)?;
+    validate_bind_address(&desired.bind_address)?;
+    let my_address = normalize_my_address(&desired.my_address)?;
     validate_server_data_save_paths(launcher_root)?;
     let (mut object, source) = read_effective_config(launcher_root)?;
     if source == ConfigSource::Defaults {
@@ -710,6 +787,20 @@ pub fn save_server_settings(
         object.insert(
             "httpsPort".to_owned(),
             serde_json::Value::from(desired.https_port),
+        );
+        changed = true;
+    }
+    if desired.bind_address != current.bind_address {
+        object.insert(
+            "bindAddress".to_owned(),
+            serde_json::Value::String(desired.bind_address.clone()),
+        );
+        changed = true;
+    }
+    if my_address != current.my_address {
+        object.insert(
+            "myAddress".to_owned(),
+            serde_json::Value::String(my_address),
         );
         changed = true;
     }
@@ -994,6 +1085,21 @@ mod tests {
         (temp, root, server)
     }
 
+    fn update_from(view: &super::ServerSettingsView) -> super::ServerSettingsUpdate {
+        super::ServerSettingsUpdate {
+            skip_tutorial: view.skip_tutorial,
+            auto_create_account: view.auto_create_account,
+            http_port: view.http_port,
+            https_port: view.https_port,
+            bind_address: view.bind_address.clone(),
+            my_address: view.my_address.clone(),
+            chat_enabled: view.chat_enabled,
+            hub_enabled: view.hub_enabled,
+            administrator_names: view.administrator_names.clone(),
+            nrs_mode: view.nrs_mode,
+        }
+    }
+
     #[test]
     fn legacy_profile_database_is_copied_once_and_legacy_is_left_intact() {
         let (_temp, root, server) = layout();
@@ -1122,6 +1228,8 @@ mod tests {
             auto_create_account: false,
             http_port: 18081,
             https_port: 18443,
+            bind_address: "0.0.0.0".to_owned(),
+            my_address: "26.1.2.3".to_owned(),
             chat_enabled: false,
             hub_enabled: false,
             administrator_names: vec!["TestAdmin".to_owned()],
@@ -1194,6 +1302,8 @@ mod tests {
             auto_create_account: template_view.auto_create_account,
             http_port: template_view.http_port,
             https_port: template_view.https_port,
+            bind_address: template_view.bind_address.clone(),
+            my_address: template_view.my_address.clone(),
             chat_enabled: template_view.chat_enabled,
             hub_enabled: template_view.hub_enabled,
             administrator_names: template_view.administrator_names.clone(),
@@ -1220,6 +1330,8 @@ mod tests {
             auto_create_account: current.auto_create_account,
             http_port: current.http_port,
             https_port: current.https_port,
+            bind_address: current.bind_address.clone(),
+            my_address: current.my_address.clone(),
             chat_enabled: current.chat_enabled,
             hub_enabled: current.hub_enabled,
             administrator_names: current.administrator_names.clone(),
@@ -1238,6 +1350,8 @@ mod tests {
             auto_create_account: false,
             http_port: 8080,
             https_port: 8443,
+            bind_address: "0.0.0.0".to_owned(),
+            my_address: "http://26.1.2.3///".to_owned(),
             chat_enabled: true,
             hub_enabled: true,
             administrator_names: vec!["Alice".to_owned(), "Bob".to_owned()],
@@ -1251,6 +1365,8 @@ mod tests {
         assert_eq!(view.nrs_mode, NrsMode::ENrs);
         assert_eq!(view.nrs_addresses, ["e-nrs.source.wf"]);
         assert_eq!(view.dtls, Some(99));
+        assert_eq!(view.bind_address, "0.0.0.0");
+        assert_eq!(view.my_address, "26.1.2.3");
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&prepared.config_file).unwrap()).unwrap();
         assert_eq!(saved["manual"], serde_json::json!({"nested": [1, 2, 3]}));
@@ -1260,6 +1376,8 @@ mod tests {
         assert_eq!(saved["logger"]["custom"], "keep");
         assert_eq!(saved["httpPort"], 8080);
         assert_eq!(saved["httpsPort"], 8443);
+        assert_eq!(saved["bindAddress"], "0.0.0.0");
+        assert_eq!(saved["myAddress"], "26.1.2.3");
         assert_eq!(
             saved["administratorNames"],
             serde_json::json!(["Alice", "Bob"])
@@ -1319,6 +1437,8 @@ mod tests {
             auto_create_account: view.auto_create_account,
             http_port: view.http_port,
             https_port: view.https_port,
+            bind_address: view.bind_address.clone(),
+            my_address: view.my_address.clone(),
             chat_enabled: view.chat_enabled,
             hub_enabled: view.hub_enabled,
             administrator_names: view.administrator_names.clone(),
@@ -1360,6 +1480,8 @@ mod tests {
             auto_create_account: view.auto_create_account,
             http_port: view.http_port,
             https_port: view.https_port,
+            bind_address: view.bind_address.clone(),
+            my_address: view.my_address.clone(),
             chat_enabled: view.chat_enabled,
             hub_enabled: view.hub_enabled,
             administrator_names: view.administrator_names.clone(),
@@ -1521,6 +1643,8 @@ mod tests {
                 auto_create_account: view.auto_create_account,
                 http_port: view.http_port,
                 https_port: view.https_port,
+                bind_address: view.bind_address.clone(),
+                my_address: view.my_address.clone(),
                 chat_enabled: view.chat_enabled,
                 hub_enabled: view.hub_enabled,
                 administrator_names: view.administrator_names.clone(),
@@ -1554,6 +1678,202 @@ mod tests {
                 "round {round}: a concurrent save must not permanently bake the fallback label"
             );
             assert_eq!(config["skipTutorial"], update.skip_tutorial);
+        }
+    }
+
+    #[test]
+    fn server_settings_default_and_preserve_bind_and_my_address() {
+        use super::{prepare, read_server_settings, save_server_settings};
+
+        let (_temp, root, server) = layout();
+        let defaults = read_server_settings(&root).unwrap();
+        assert_eq!(defaults.bind_address, "127.0.0.1");
+        assert_eq!(defaults.my_address, "localhost");
+
+        let prepared = prepare(&root, &server).unwrap();
+        let mut manual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&prepared.config_file).unwrap()).unwrap();
+        manual["bindAddress"] = serde_json::json!("192.168.1.44");
+        manual["myAddress"] = serde_json::json!("26.0.0.9");
+        manual["manual"] = serde_json::json!({"keep": [1, 2, 3]});
+        std::fs::write(&prepared.config_file, serde_json::to_vec(&manual).unwrap()).unwrap();
+        let custom = read_server_settings(&root).unwrap();
+        assert_eq!(custom.bind_address, "192.168.1.44");
+        assert_eq!(custom.my_address, "26.0.0.9");
+
+        let before = std::fs::read(&prepared.config_file).unwrap();
+        let (_, changed) = save_server_settings(&root, &update_from(&custom)).unwrap();
+        assert!(!changed);
+        assert_eq!(std::fs::read(&prepared.config_file).unwrap(), before);
+
+        let mut altered = update_from(&custom);
+        altered.skip_tutorial = !custom.skip_tutorial;
+        let (saved, changed) = save_server_settings(&root, &altered).unwrap();
+        assert!(changed);
+        assert_eq!(saved.bind_address, "192.168.1.44");
+        assert_eq!(saved.my_address, "26.0.0.9");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&prepared.config_file).unwrap()).unwrap();
+        assert_eq!(written["bindAddress"], "192.168.1.44");
+        assert_eq!(written["myAddress"], "26.0.0.9");
+        assert_eq!(written["manual"], serde_json::json!({"keep": [1, 2, 3]}));
+    }
+
+    #[test]
+    fn my_address_normalizes_scheme_and_trailing_slashes_and_defaults_empty() {
+        use super::{prepare, read_server_settings, save_server_settings};
+
+        for (input, expected) in [
+            ("http://26.1.2.3", "26.1.2.3"),
+            ("HTTP://26.1.2.3/", "26.1.2.3"),
+            ("https://Example.COM///", "Example.COM"),
+            ("  HtTpS://play.example.test/  ", "play.example.test"),
+            ("localhost", "localhost"),
+            ("http://", "localhost"),
+            ("https:///", "localhost"),
+            ("", "localhost"),
+            ("   ", "localhost"),
+        ] {
+            let (_temp, root, server) = layout();
+            let prepared = prepare(&root, &server).unwrap();
+            let mut seeded: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&prepared.config_file).unwrap()).unwrap();
+            seeded["myAddress"] = serde_json::json!("seed.invalid");
+            std::fs::write(&prepared.config_file, serde_json::to_vec(&seeded).unwrap()).unwrap();
+            let current = read_server_settings(&root).unwrap();
+            let mut desired = update_from(&current);
+            desired.bind_address = "0.0.0.0".to_owned();
+            desired.my_address = input.to_owned();
+            let (saved, _) = save_server_settings(&root, &desired)
+                .unwrap_or_else(|error| panic!("rejected {input:?}: {error}"));
+            assert_eq!(saved.my_address, expected, "input {input:?}");
+            let written: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(server_data_root(&root).join("config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(written["myAddress"], expected, "input {input:?}");
+            assert_eq!(written["bindAddress"], "0.0.0.0");
+        }
+
+        let (_temp, root, server) = layout();
+        let prepared = prepare(&root, &server).unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&prepared.config_file).unwrap()).unwrap();
+        config["myAddress"] = serde_json::json!("26.9.9.9");
+        std::fs::write(&prepared.config_file, serde_json::to_vec(&config).unwrap()).unwrap();
+        let current = read_server_settings(&root).unwrap();
+        let mut desired = update_from(&current);
+        desired.my_address = "   ".to_owned();
+        let (saved, changed) = save_server_settings(&root, &desired).unwrap();
+        assert!(
+            changed,
+            "clearing a non-default address must write localhost"
+        );
+        assert_eq!(saved.my_address, "localhost");
+    }
+
+    #[test]
+    fn my_address_rejects_unsafe_values_without_writing() {
+        use super::{prepare, read_server_settings, save_server_settings};
+
+        let (_temp, root, server) = layout();
+        let prepared = prepare(&root, &server).unwrap();
+        let before = std::fs::read(&prepared.config_file).unwrap();
+        let current = read_server_settings(&root).unwrap();
+        for bad in [
+            "bad host",
+            "bad\thost",
+            "bad\nhost",
+            "bad\rhost",
+            "bad\u{7f}host",
+            "bad\"host",
+            "bad'host",
+            "host/path",
+            "host\\path",
+            "host:8080",
+            "https://host:8080/",
+            "user@host",
+            "host?query",
+            "host#fragment",
+            "münich",
+        ] {
+            let mut desired = update_from(&current);
+            desired.my_address = bad.to_owned();
+            let error = save_server_settings(&root, &desired)
+                .expect_err("unsafe myAddress must be rejected");
+            assert!(
+                error.to_string().contains("myAddress"),
+                "unexpected error for {bad:?}: {error}"
+            );
+            assert_eq!(
+                std::fs::read(&prepared.config_file).unwrap(),
+                before,
+                "rejected myAddress {bad:?} must not rewrite config.json"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_address_accepts_loopback_wildcard_and_custom_hosts_and_rejects_unsafe_values() {
+        use super::{prepare, read_server_settings, save_server_settings};
+
+        for accepted in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "192.168.1.20",
+            "my-host.local",
+            "::1",
+        ] {
+            let (_temp, root, server) = layout();
+            let prepared = prepare(&root, &server).unwrap();
+            let mut seeded: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&prepared.config_file).unwrap()).unwrap();
+            seeded["bindAddress"] = serde_json::json!("10.0.0.1");
+            std::fs::write(&prepared.config_file, serde_json::to_vec(&seeded).unwrap()).unwrap();
+            let current = read_server_settings(&root).unwrap();
+            let mut desired = update_from(&current);
+            desired.bind_address = accepted.to_owned();
+            let (saved, _) = save_server_settings(&root, &desired)
+                .unwrap_or_else(|error| panic!("rejected bindAddress {accepted:?}: {error}"));
+            assert_eq!(saved.bind_address, accepted);
+            let written: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(server_data_root(&root).join("config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(written["bindAddress"], accepted);
+        }
+
+        let (_temp, root, server) = layout();
+        let prepared = prepare(&root, &server).unwrap();
+        let before = std::fs::read(&prepared.config_file).unwrap();
+        let current = read_server_settings(&root).unwrap();
+        for bad in [
+            "",
+            " ",
+            "bad host",
+            "bad\thost",
+            "bad\nhost",
+            "bad\rhost",
+            "bad\u{7f}host",
+            "bad\"host",
+            "bad'host",
+            "host/path",
+            "host\\path",
+            "münich",
+        ] {
+            let mut desired = update_from(&current);
+            desired.bind_address = bad.to_owned();
+            let error = save_server_settings(&root, &desired)
+                .expect_err("unsafe bindAddress must be rejected");
+            assert!(
+                error.to_string().contains("bindAddress"),
+                "unexpected error for {bad:?}: {error}"
+            );
+            assert_eq!(
+                std::fs::read(&prepared.config_file).unwrap(),
+                before,
+                "rejected bindAddress {bad:?} must not rewrite config.json"
+            );
         }
     }
 }

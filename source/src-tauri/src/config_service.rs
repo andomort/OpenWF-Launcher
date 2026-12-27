@@ -367,6 +367,8 @@ fn update_ports_in_root(
         auto_create_account: current.auto_create_account,
         http_port,
         https_port,
+        bind_address: current.bind_address.clone(),
+        my_address: current.my_address.clone(),
         chat_enabled: current.chat_enabled,
         hub_enabled: current.hub_enabled,
         administrator_names: current.administrator_names.clone(),
@@ -1027,6 +1029,8 @@ mod tests {
             auto_create_account: view.auto_create_account,
             http_port: view.http_port,
             https_port: view.https_port,
+            bind_address: view.bind_address.clone(),
+            my_address: view.my_address.clone(),
             chat_enabled: view.chat_enabled,
             hub_enabled: view.hub_enabled,
             administrator_names: view.administrator_names.clone(),
@@ -1049,12 +1053,16 @@ mod tests {
         general_update.skip_tutorial = true;
         general_update.auto_create_account = true;
         general_update.nrs_mode = NrsMode::ENrs;
+        general_update.bind_address = "0.0.0.0".to_owned();
+        general_update.my_address = "http://26.1.2.3/".to_owned();
         let saved_general = save_server_settings_in_root(&root, &general_update, true)
             .expect("save general server settings while a session is active");
         assert!(saved_general.skip_tutorial);
         assert!(saved_general.auto_create_account);
         assert_eq!(saved_general.nrs_mode, NrsMode::ENrs);
         assert_eq!(saved_general.administrator_names, vec!["LotusAdmin"]);
+        assert_eq!(saved_general.bind_address, "0.0.0.0");
+        assert_eq!(saved_general.my_address, "26.1.2.3");
 
         let config_path = root.join("OpenWF-Core/ServerData/config.json");
         let before = std::fs::read(&config_path).unwrap();
@@ -1185,6 +1193,8 @@ mod tests {
             auto_create_account: true,
             http_port: http,
             https_port: https,
+            bind_address: "127.0.0.1".to_owned(),
+            my_address: "localhost".to_owned(),
             chat_enabled: false,
             hub_enabled: false,
             administrator_names: Vec::new(),

@@ -17,6 +17,7 @@ pub mod disk_space;
 pub mod download;
 mod external_links;
 mod file_ops;
+pub mod firewall;
 pub mod generic_install;
 mod http_limits;
 pub mod install_readiness;
@@ -153,6 +154,7 @@ pub fn run() -> i32 {
             session_service::verify_installed_files,
             session_service::open_instance_folder,
             session_service::launch_instance,
+            session_service::start_server_only,
             vc_redist::check_vc_redist_status,
             vc_redist::install_vc_redist,
             vc_redist::check_windows_prerequisites,
@@ -192,6 +194,8 @@ pub fn run() -> i32 {
             quick_repair::quick_repair_instance,
             diagnostics::get_support_report,
             diagnostics::export_support_report,
+            firewall::check_node_firewall_status,
+            firewall::allow_node_in_firewall,
             launcher_log::log_frontend_error,
             user_install_import::open_magnet_link,
             user_install_import::pick_user_install_folder,
