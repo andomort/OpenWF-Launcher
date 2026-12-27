@@ -54,6 +54,16 @@ Some archived versions are only available as BitTorrent downloads:
 3. Back in the launcher, click **Import downloaded folder** and select the completed folder.
 4. The launcher copies and sets up the build inside your `Games` folder without touching or moving your original torrent files (so you can keep seeding if you want).
 
+### Importing an Existing Warframe Folder
+
+If you already have a Warframe folder on your PC (for example, a standalone install or an older manual OpenWF setup) and don't want to re-download it:
+
+1. Open the **Play** tab and click **Import existing game**.
+2. Pick the folder containing your Warframe install (the launcher also searches nested subfolders if `Warframe.x64.exe` is inside a folder like `Downloaded\Public`, and lets you pick which build if multiple are found).
+3. The launcher auto-detects the build version and matches it to the OpenWF archive when possible so **Versions** shows it as Installed.
+4. Optionally turn on **Also import an existing SpaceNinjaServer database** in the same window to bring over your previous save data at the same time.
+5. Click **Import**. The launcher copies the files into `Games\<version>\`, adds the right Bootstrapper DLL, and leaves your original folder completely untouched.
+
 ### Older Builds & Prerequisites
 
 - **Missing Visual C++ or DirectX:** When launching an older build, the launcher checks if your PC is missing required Microsoft Visual C++ (2010 to 2022) or DirectX (June 2010) packages and offers to download and install the official Microsoft installers for you.
@@ -75,7 +85,7 @@ Open the **Play** tab to see all of your installed Warframe versions.
   - If you launched a game with auto-start server turned off, **Start server only** stays available if you decide to start your local server while the game is open.
 - **Manage menu (per build):**
   - **Open game folder:** Opens that version's folder in File Explorer (`Games\<version>\`).
-  - **Verify:** Checks your installed files against the saved integrity manifest.
+  - **Verify files:** Checks your installed files against the saved integrity manifest.
   - **Quick repair:** Restores missing or modified Bootstrapper / OpenWF files for that build (useful if an antivirus deletes `dwmapi.dll`).
   - **Uninstall:** Removes that game build and its mod loadout without touching your SpaceNinjaServer save data.
 
@@ -115,8 +125,7 @@ You and your friends must be on the **same Warframe version** and connected over
 
 Open the **Mods** tab to manage OpenWF metadata patches and scripts for U8+ 64-bit builds (excluding 32-bit 13.1.1).
 
-- **Metadata patches (`.txt`):** Click to import `.txt` metadata patch files and toggle them per build.
-- **Custom scripts (`.pluto` / `.lua`):** Import your own scripts, toggle them per build, and enable **Auto-start** if you want the Bootstrapper to run them automatically on launch.
+- **Metadata patches (`.txt`) & Custom scripts (`.pluto` / `.lua`):** Click **+ Import mod** to import one or multiple files at once into your library (your originals stay untouched and nothing is auto-enabled). Toggle them per build, and enable **Auto-start** on scripts you want the Bootstrapper to run automatically on launch.
 - **Built-in OpenWF sample scripts:** Toggle any of OpenWF's 20 built-in sample scripts (such as Chat Commands, etc.) per build.
 - Most script toggles can be flipped while playing and reloaded through the Bootstrapper.
 
@@ -150,8 +159,9 @@ Open **Settings > Storage & Backups**:
 - **Player data:** Your save database lives in `OpenWF-Core\ServerData\database`, separate from your game installs.
   - **Back up now:** Saves a named snapshot of your current player data.
   - **Restore:** Once you have at least one saved backup, click **Restore** next to it to roll back (the launcher automatically backs up your current data before restoring).
+  - **Import database:** Copies an existing MongoDB `database` folder from an older SpaceNinjaServer folder into `OpenWF-Core\ServerData\database`. Your current active data is backed up automatically first, and your original folder is never modified.
   - **Start fresh player data:** Resets your active save database to a clean slate while keeping your backups intact.
-  - **Downgrade protection:** If you launch an older Warframe version than the newest version your save database has used, the launcher warns you and lets you back up or start fresh so your save does not get broken by a downgrade.
+  - **Downgrade protection:** If you launch an older Warframe version than the newest version your save database has used, the launcher warns you and lets you **Continue with backup**, **Continue without backup**, or **Cancel** so your save does not get broken by a downgrade.
 
 ---
 

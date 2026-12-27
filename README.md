@@ -9,7 +9,7 @@ For a full walkthrough, multiplayer setup, and troubleshooting FAQ, see **[GUIDE
 
 ## Getting Started
 
-1. Go to [Releases](https://github.com/andomort/OpenWF-Launcher/releases) and download **`openwf-launcher.exe`** (you do **not** need `openwf-launcher-release.json` — the launcher checks it automatically for updates).
+1. Go to [Releases](https://github.com/andomort/OpenWF-Launcher/releases) and download **`openwf-launcher.exe`** (you do **not** need `openwf-launcher-release.json`; the launcher checks it automatically for updates).
 2. Double-click `openwf-launcher.exe` and pick a folder for your OpenWF data and games (ideally a drive with **100 GB+ free** for modern Warframe builds).
 3. Click **Install runtime** to let the launcher set up SpaceNinjaServer and its required tools inside that folder.
 4. Open **Versions**, pick a Warframe version, and click **Install**. Once finished, click **Play** and log in with any email and password you want to create your local offline account.
@@ -28,8 +28,9 @@ For a full walkthrough, multiplayer setup, and troubleshooting FAQ, see **[GUIDE
 - **Automatic version archive:** Checks the OpenWF version archive for new game versions, and should automatically support 1-click downloads and installs of them without needing a launcher update.
 - **BitTorrent build imports:** For User Installation builds of the game, you can open the magnet link in your own torrent client and import the finished folder without touching your original files.
 - **Automatic Windows runtime setup:** Detects if an older Warframe build needs missing Microsoft Visual C++ (2010–2022) or DirectX (June 2010) and offers to install the official Microsoft packages for you.
-- **Built-in Mod Manager:** Add `.txt` metadata patches and `.pluto`/`.lua` scripts, toggle them per build, and enable Auto-start for your custom scripts or OpenWF's 20 built-in sample scripts.
-- **Easy Server & Client config:** Add WebUI administrators, check/switch local ports, install optional Chat/Hub servers and stripped assets, or open `config.json` and `Client Config.json` directly — even while playing.
+- **Import existing installs & saves:** Already have a standalone/manual Warframe install or an older SpaceNinjaServer database? Use **Play → Import existing game** (with automatic version detection and optional database import) or **Settings → Storage & Backups → Player data → Import database** to copy them into the launcher without modifying your original files.
+- **Built-in Mod Manager:** Add `.txt` metadata patches and `.pluto`/`.lua` scripts (single or multi-file import), toggle them per build, and enable Auto-start for your custom scripts or OpenWF's 20 built-in sample scripts.
+- **Easy Server & Client config:** Add WebUI administrators, check/switch local ports, install optional Chat/Hub servers and stripped assets, or open `config.json` and `Client Config.json` directly, even while playing.
 - **Multiplayer hosting and joining:** Bind SpaceNinjaServer to your LAN or VPN, run a standalone server without launching Warframe, and point a client build at a friend's server. A Windows Firewall check and one-click Node.js rule fix are built in.
 - **Save backups, repair & safety:** Back up or reset your local player data, restore missing files with Quick Repair, prevent accidental launches while live retail Warframe is running, and export a plain-text diagnostics report for troubleshooting.
 - **Signed launcher updates:** Checks GitHub Releases for updates and only downloads/installs them when you choose.
@@ -42,7 +43,7 @@ OpenWF can host a SpaceNinjaServer on your PC for friends on the same network or
 ### Host
 
 1. Open **Config → Multiplayer**, find **Host a server**, and turn on **Allow network connections**. Enter your LAN, Radmin VPN, public IP (if port forwarding), or other multiplayer VPN address in **Host address (myAddress)** and click **Save host settings**. SpaceNinjaServer reloads the bind address live if it is already running.
-2. Open **Config → Services & NRS** and choose **e-nrs** or **o-nrs** for your build's version range. Optionally enable the Chat and Hub servers if you want features that use them. Click **Save**.
+2. Open **Config → Services & NRS** and choose **e-nrs** or **o-nrs** for your build's version range. Optionally enable the Chat and Hub servers if you want features that use them. Click **Save server settings**.
 3. Still in **Config → Multiplayer**, use **Windows Firewall (Node.js)** under **Host a server** and click **Check firewall**. If Private or Public is not allowed, click **Allow Node.js in Windows Firewall** and approve the Windows administrator prompt.
 4. Open **Play** and click **Start server only** to keep SpaceNinjaServer running without launching Warframe. The standalone server card has the **Server WebUI** button, and **Config → Multiplayer** shows the address friends should use.
 
