@@ -3460,7 +3460,45 @@ pub async fn pick_mod_file(
     let Some(selected) = dialog.pick_file().await else {
         return Ok(None);
     };
-    let path = selected.path().to_path_buf();
+    Ok(Some(picked_mod_from_path(selected.path(), parsed)?))
+}
+
+#[tauri::command]
+pub async fn pick_mod_files(
+    kind: String,
+    window: tauri::Window,
+) -> Result<Vec<PickedModFile>, SessionCommandError> {
+    let parsed = if kind == "any" {
+        None
+    } else {
+        Some(ModKind::parse(&kind)?)
+    };
+    let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    let dialog = match parsed {
+        Some(ModKind::MetadataPatch) => dialog
+            .set_title("Choose OpenWF metadata patches")
+            .add_filter("OpenWF metadata patch (.txt)", &["txt"]),
+        Some(ModKind::Script) => dialog
+            .set_title("Choose OpenWF scripts")
+            .add_filter("OpenWF scripts (.pluto, .lua)", &["pluto", "lua"]),
+        None => dialog.set_title("Choose OpenWF mods").add_filter(
+            "OpenWF Mods (*.txt; *.pluto; *.lua)",
+            &["txt", "pluto", "lua"],
+        ),
+    };
+    let Some(selected) = dialog.pick_files().await else {
+        return Ok(Vec::new());
+    };
+    selected
+        .iter()
+        .map(|file| picked_mod_from_path(file.path(), parsed))
+        .collect()
+}
+
+fn picked_mod_from_path(
+    path: &Path,
+    parsed: Option<ModKind>,
+) -> Result<PickedModFile, SessionCommandError> {
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
@@ -3483,11 +3521,11 @@ pub async fn pick_mod_file(
         })?,
     };
     validate_mod_file_name(&file_name, resolved)?;
-    Ok(Some(PickedModFile {
+    Ok(PickedModFile {
         kind: resolved,
         source_path: path.to_string_lossy().into_owned(),
         file_name,
-    }))
+    })
 }
 
 #[tauri::command]

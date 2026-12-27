@@ -6,6 +6,7 @@ import {
   type CacheStorageStatus,
   type CacheUsage,
   type CommandError,
+  type ExistingDatabaseCandidate,
   type LauncherLocationSource,
   type LauncherLocationView,
   type LauncherPreferences,
@@ -32,8 +33,11 @@ import {
   getRuntimeSetupStatus,
   getServerDataStatus,
   getSupportReport,
+  importPlayerDataDatabase,
+  inspectExistingDatabaseFolder,
   normalizeError,
   pauseJob,
+  pickExistingDatabaseFolder,
   pickLauncherFolder,
   restorePlayerData,
   restartAsAdministrator,
@@ -55,7 +59,13 @@ import { InfoHint } from "./InfoHint";
 import { JobProgress } from "./JobProgress";
 import { ElevationConfirmDialog, LauncherElevationBanner } from "./LauncherElevation";
 import { ModalDialog } from "./ModalDialog";
-import { BackupNameDialog, DeleteBackupDialog, FreshDataDialog, RestoreDataDialog } from "./PlayerDataDialogs";
+import {
+  BackupNameDialog,
+  DeleteBackupDialog,
+  FreshDataDialog,
+  ImportDatabaseDialog,
+  RestoreDataDialog,
+} from "./PlayerDataDialogs";
 
 type SettingsSection = "general" | "updates" | "storage" | "diagnostics";
 
@@ -173,6 +183,10 @@ export function SettingsView({
   const [backupNaming, setBackupNaming] = useState(false);
   const [restoreTarget, setRestoreTarget] = useState<SavedPlayerData | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SavedPlayerData | null>(null);
+  const [existingDatabaseDialog, setExistingDatabaseDialog] = useState<{
+    candidates: ExistingDatabaseCandidate[];
+    selectedIndex: number;
+  } | null>(null);
   const [reinstallRuntimeDialog, setReinstallRuntimeDialog] = useState(false);
   const [freshDialog, setFreshDialog] = useState(false);
   const [cacheStatus, setCacheStatus] = useState<CacheStorageStatus | null>(null);
@@ -799,6 +813,49 @@ export function SettingsView({
       setDeleteTarget(null);
       setDataNotice(`Permanently deleted the backup “${receipt.trashed.name}”.`);
       await reload();
+    } catch (caught) {
+      setDataDialogError(normalizeError(caught));
+    } finally {
+      setDataActionBusy(false);
+    }
+  }
+
+  async function beginDatabaseImport() {
+    setDataActionBusy(true);
+    setError(null);
+    setDataDialogError(null);
+    setDataNotice(null);
+    try {
+      const folderPath = await pickExistingDatabaseFolder();
+      if (!folderPath) return;
+      const candidates = await inspectExistingDatabaseFolder(folderPath);
+      const first = candidates[0];
+      if (!first) return;
+      setExistingDatabaseDialog({ candidates, selectedIndex: 0 });
+    } catch (caught) {
+      setError(normalizeError(caught));
+    } finally {
+      setDataActionBusy(false);
+    }
+  }
+
+  async function importDatabase() {
+    const dialog = existingDatabaseDialog;
+    const candidate = dialog?.candidates[dialog.selectedIndex] ?? dialog?.candidates[0];
+    if (!dialog || !candidate) return;
+    setDataActionBusy(true);
+    setError(null);
+    setDataDialogError(null);
+    setDataNotice(null);
+    try {
+      const nextStatus = await importPlayerDataDatabase(candidate.sourceDir);
+      setExistingDatabaseDialog(null);
+      setDataStatus(nextStatus);
+      setDataNotice(
+        `Imported the SpaceNinjaServer database from “${candidate.relativeLabel}”. Your previous active player data was backed up first.`,
+      );
+      await reload();
+      onDataChanged();
     } catch (caught) {
       setDataDialogError(normalizeError(caught));
     } finally {
@@ -1556,6 +1613,14 @@ export function SettingsView({
             >
               Start fresh player data
             </button>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={playerDataLocked}
+              onClick={() => void beginDatabaseImport()}
+            >
+              Import database
+            </button>
           </div>
         </div>
         {dataNotice ? (
@@ -1734,6 +1799,27 @@ export function SettingsView({
             setFreshDialog(false);
           }}
           onConfirm={() => void startFresh()}
+        />
+      ) : null}
+      {existingDatabaseDialog ? (
+        <ImportDatabaseDialog
+          candidates={existingDatabaseDialog.candidates}
+          selectedIndex={existingDatabaseDialog.selectedIndex}
+          sizeUnit={displayUnits.sizeUnit}
+          busy={dataActionBusy}
+          actionBusy={playerDataLocked}
+          error={dataDialogError}
+          onCancel={() => {
+            setDataDialogError(null);
+            setExistingDatabaseDialog(null);
+          }}
+          onSelect={(selectedIndex) =>
+            setExistingDatabaseDialog({
+              ...existingDatabaseDialog,
+              selectedIndex,
+            })
+          }
+          onConfirm={() => void importDatabase()}
         />
       ) : null}
       {reinstallRuntimeDialog ? (

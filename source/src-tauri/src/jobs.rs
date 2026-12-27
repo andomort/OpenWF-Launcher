@@ -261,6 +261,21 @@ impl JobHandle {
             Some("Import cancelled. The original download folder was not changed.".to_owned());
     }
 
+    /// Existing game-folder imports use the same cancellable job kind without
+    /// calling the user's original folder a download.
+    pub fn configure_existing_game_import_messages(&self) {
+        *self
+            .cancel_message
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some("Cancelling import; the original game folder stays untouched.".to_owned());
+        *self
+            .cancelled_message
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some("Import cancelled. The original game folder was not changed.".to_owned());
+    }
+
     pub fn cancel_flag(&self) -> CancelFlag {
         self.cancel.clone()
     }

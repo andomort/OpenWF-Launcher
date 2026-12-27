@@ -252,6 +252,30 @@ export interface TrashPlayerDataReceipt {
   removedFrom: string;
 }
 
+export interface ExistingDatabaseCandidate {
+  sourceDir: string;
+  relativeLabel: string;
+  sizeBytes: number;
+  modifiedAtMs: number;
+}
+
+/** Native folder picker for an existing SpaceNinjaServer MongoDB database folder. */
+export function pickExistingDatabaseFolder(): Promise<string | null> {
+  return invoke<string | null>("pick_existing_database_folder");
+}
+
+/** Read-only scan of a folder for existing SpaceNinjaServer MongoDB databases. */
+export function inspectExistingDatabaseFolder(
+  folderPath: string,
+): Promise<ExistingDatabaseCandidate[]> {
+  return invoke<ExistingDatabaseCandidate[]>("inspect_existing_database_folder", { folderPath });
+}
+
+/** Back up active player data first, then activate a verified copy of the selected database. */
+export function importPlayerDataDatabase(sourceDir: string): Promise<PlayerDataStatus> {
+  return invoke<PlayerDataStatus>("import_player_data_database", { sourceDir });
+}
+
 /** Read-only comparison of the selected build with the newest recorded launch. */
 export function getPlayerDataCompatibility(version: string): Promise<PlayerDataCompatibility> {
   return invoke<PlayerDataCompatibility>("get_player_data_compatibility", { version });
@@ -615,6 +639,11 @@ export function pickModFile(kind: ModKind | "any"): Promise<PickedModFile | null
   return invoke<PickedModFile | null>("pick_mod_file", { kind });
 }
 
+/** Native multi-file picker filtered by one kind, or `"any"` for all supported mod files. */
+export function pickModFiles(kind: ModKind | "any"): Promise<PickedModFile[]> {
+  return invoke<PickedModFile[]>("pick_mod_files", { kind });
+}
+
 /** Copy one user-selected file into the library. Never auto-enables it. */
 export function importMod(
   name: string,
@@ -810,7 +839,7 @@ export interface UserInstallImportReceipt {
   instanceDirectory: string;
   executableName: string;
   bootstrapperDll: string | null;
-  installKind: "userInstallationImport";
+  installKind: "userInstallationImport" | "existingGameImport";
   installedFiles: number;
   installedBytes: number;
   manifestSha256: string;
@@ -914,6 +943,30 @@ export function pickUserInstallFolder(): Promise<string | null> {
 /** Copy a completed user-installation folder into managed staging and commit it. */
 export function startUserInstallImport(catalogId: string, sourceDir: string): Promise<JobView> {
   return invoke<JobView>("start_user_install_import", { catalogId, sourceDir });
+}
+
+export interface ExistingGameCandidate {
+  sourceDir: string;
+  relativeLabel: string;
+  executableName: string;
+  architecture: "x64" | "x86";
+  sizeBytes: number;
+  detectedVersion: string;
+  matchedCatalogId: string | null;
+}
+
+/** Read-only scan of an existing Warframe folder for importable game builds. */
+export function inspectExistingGameFolder(folderPath: string): Promise<ExistingGameCandidate[]> {
+  return invoke<ExistingGameCandidate[]>("inspect_existing_game_folder", { folderPath });
+}
+
+/** Copy an existing Warframe folder into Games\<version> as a tracked, cancellable job. */
+export function startExistingGameImport(
+  sourceDir: string,
+  versionLabel: string,
+  catalogId: string | null,
+): Promise<JobView> {
+  return invoke<JobView>("start_existing_game_import", { sourceDir, versionLabel, catalogId });
 }
 
 export interface OptionalBuildPatchReceipt {

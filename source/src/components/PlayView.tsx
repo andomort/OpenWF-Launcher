@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   type CommandError,
+  type ExistingGameCandidate,
   type InstallCandidate,
   type InstalledInstance,
   type InstalledVerification,
@@ -24,6 +25,7 @@ import {
   getPlayerDataCompatibility,
   getPreferences,
   getRuntimeSetupStatus,
+  inspectExistingGameFolder,
   installOptionalBuildPatch,
   installWindowsPrerequisites,
   launchInstance,
@@ -33,11 +35,13 @@ import {
   openInstanceFolder,
   openLocalWebUi,
   pauseJob,
+  pickUserInstallFolder,
   quickRepairInstance,
   removeInstalled,
   restartAsAdministrator,
   sessionStatus,
   startServerOnly,
+  startExistingGameImport,
   startInstall,
   startPrepare,
   stopGameKeepServer,
@@ -76,6 +80,7 @@ function errorTitle(error: CommandError): string {
     return "Couldn’t install required Windows runtimes";
   }
   if (error.code.startsWith("optional_patch_")) return "Couldn’t install the English patch";
+  if (error.code.startsWith("existing_game_")) return "Couldn’t import the existing game";
   if (error.code.startsWith("user_import_") || error.code.startsWith("user_install_")) {
     return "Couldn’t import the downloaded folder";
   }
@@ -189,6 +194,13 @@ export function PlayView({
   } | null>(null);
   const [pendingRemove, setPendingRemove] = useState<InstalledInstance | null>(null);
   const [uninstallError, setUninstallError] = useState<CommandError | null>(null);
+  const [existingGameDialog, setExistingGameDialog] = useState<{
+    candidates: ExistingGameCandidate[];
+    selectedIndex: number;
+    versionLabel: string;
+  } | null>(null);
+  const [existingGameError, setExistingGameError] = useState<CommandError | null>(null);
+  const [existingGameSubmitting, setExistingGameSubmitting] = useState(false);
   const [verification, setVerification] = useState<{
     version: string;
     result: InstalledVerification;
@@ -624,6 +636,63 @@ export function PlayView({
     }
   }
 
+  function beginExistingImport() {
+    setExistingGameError(null);
+    setVerification(null);
+    setRepairResult(null);
+    return runAction("import-existing-game", async () => {
+      const folderPath = await pickUserInstallFolder();
+      if (!folderPath) return;
+      const candidates = await inspectExistingGameFolder(folderPath);
+      const first = candidates[0];
+      if (!first) return;
+      setExistingGameError(null);
+      setExistingGameDialog({
+        candidates,
+        selectedIndex: 0,
+        versionLabel: first.detectedVersion,
+      });
+    });
+  }
+
+  async function submitExistingImport() {
+    const dialog = existingGameDialog;
+    const candidate = dialog?.candidates[dialog.selectedIndex] ?? dialog?.candidates[0];
+    if (!dialog || !candidate || existingGameSubmitting) return;
+    const versionLabel = dialog.versionLabel.trim();
+    if (!versionLabel) {
+      setExistingGameError({
+        code: "existing_game_version_invalid",
+        message: "Enter a version label for the imported build.",
+        detail: null,
+        retryable: false,
+      });
+      return;
+    }
+    const catalogId =
+      candidate.matchedCatalogId && versionLabel === candidate.detectedVersion
+        ? candidate.matchedCatalogId
+        : null;
+    setExistingGameSubmitting(true);
+    setExistingGameError(null);
+    try {
+      const nextJob = await startExistingGameImport(
+        candidate.sourceDir,
+        versionLabel,
+        catalogId,
+      );
+      setExistingGameDialog(null);
+      setJob(nextJob);
+      setNotice(
+        `Importing ${versionLabel} from the existing folder. The original folder will not be changed.`,
+      );
+    } catch (caught) {
+      setExistingGameError(normalizeError(caught));
+    } finally {
+      setExistingGameSubmitting(false);
+    }
+  }
+
   function install(catalogId: string) {
     setVerification(null);
     setNotice(null);
@@ -760,6 +829,16 @@ export function PlayView({
   for (const instance of games) {
     versionCounts.set(instance.version, (versionCounts.get(instance.version) ?? 0) + 1);
   }
+  const selectedExistingCandidate = existingGameDialog
+    ? (existingGameDialog.candidates[existingGameDialog.selectedIndex] ??
+      existingGameDialog.candidates[0])
+    : null;
+  const existingVersionLabel = existingGameDialog?.versionLabel.trim() ?? "";
+  const existingCatalogId =
+    selectedExistingCandidate?.matchedCatalogId &&
+    existingVersionLabel === selectedExistingCandidate.detectedVersion
+      ? selectedExistingCandidate.matchedCatalogId
+      : null;
 
   return (
     <div className="view-stack">
@@ -1032,6 +1111,30 @@ export function PlayView({
         <div className="section-heading">
           <h2 id="installed-heading">Installed</h2>
           <div className="heading-actions">
+            {loaded ? (
+              <button
+                type="button"
+                className="button secondary compact"
+                disabled={
+                  working ||
+                  !runtimeReady ||
+                  installingPrerequisites ||
+                  session.running
+                }
+                title={
+                  !runtimeReady
+                    ? "Install the OpenWF runtime first."
+                    : session.running
+                      ? "Stop the current OpenWF session before importing an existing game."
+                      : working || installingPrerequisites
+                        ? "Wait for the current job to finish."
+                        : undefined
+                }
+                onClick={() => void beginExistingImport()}
+              >
+                {busyId === "import-existing-game" ? "Checking folder…" : "Import existing game"}
+              </button>
+            ) : null}
             {loaded &&
             runtimeReady &&
             !(session.running && session.session?.serverManaged === true) &&
@@ -1395,6 +1498,135 @@ export function PlayView({
             ))}
           </div>
         </section>
+      ) : null}
+      {existingGameDialog && selectedExistingCandidate ? (
+        <ModalDialog
+          labelledBy="existing-game-import-title"
+          onClose={() => {
+            if (!existingGameSubmitting) {
+              setExistingGameDialog(null);
+              setExistingGameError(null);
+            }
+          }}
+          closeDisabled={existingGameSubmitting}
+        >
+          <h2 id="existing-game-import-title">Import existing Warframe folder</h2>
+          <p>
+            OpenWF copies the selected folder into its managed Games folder and leaves the
+            original folder untouched.
+          </p>
+          {existingGameDialog.candidates.length > 1 ? (
+            <label className="dialog-field" htmlFor="existing-game-choice">
+              <span>Warframe build to import</span>
+              <select
+                id="existing-game-choice"
+                value={existingGameDialog.selectedIndex}
+                disabled={existingGameSubmitting}
+                onChange={(event) => {
+                  const selectedIndex = Number(event.target.value);
+                  const next = existingGameDialog.candidates[selectedIndex];
+                  if (!next) return;
+                  setExistingGameError(null);
+                  setExistingGameDialog({
+                    ...existingGameDialog,
+                    selectedIndex,
+                    versionLabel: next.detectedVersion,
+                  });
+                }}
+              >
+                {existingGameDialog.candidates.map((candidate, index) => (
+                  <option key={candidate.sourceDir} value={index}>
+                    {candidate.relativeLabel} · {candidate.executableName} ({candidate.architecture}) ·{" "}
+                    {formatByteSize(candidate.sizeBytes, displayUnits.sizeUnit)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <div className="dialog-note">
+            <p>
+              <strong>
+                {selectedExistingCandidate.relativeLabel === "."
+                  ? "Selected folder"
+                  : "Found in"}
+              </strong>
+              : <code>{selectedExistingCandidate.sourceDir}</code>
+            </p>
+            <p>
+              {selectedExistingCandidate.executableName} ({selectedExistingCandidate.architecture}) ·{" "}
+              {formatByteSize(selectedExistingCandidate.sizeBytes, displayUnits.sizeUnit)}
+            </p>
+          </div>
+          <label className="dialog-field" htmlFor="existing-game-version">
+            <span>Version</span>
+            <input
+              id="existing-game-version"
+              type="text"
+              value={existingGameDialog.versionLabel}
+              maxLength={64}
+              disabled={existingGameSubmitting}
+              placeholder="For example 44.1.4.1"
+              onChange={(event) => {
+                setExistingGameDialog({
+                  ...existingGameDialog,
+                  versionLabel: event.target.value,
+                });
+                setExistingGameError(null);
+              }}
+            />
+          </label>
+          {existingCatalogId ? (
+            <p className="dialog-note" role="status">
+              Matched catalog build:{" "}
+              <strong>
+                {catalogTitles.get(existingCatalogId) ?? selectedExistingCandidate.detectedVersion}
+              </strong>
+              . Versions will show it as Installed after import.
+            </p>
+          ) : (
+            <p className="dialog-note" role="status">
+              No catalog match for this version. It will be imported as a custom build and will
+              still appear on the Play tab.
+            </p>
+          )}
+          <p className="dialog-note">
+            The original folder is read-only during import. Nothing is moved, renamed, or changed
+            there.
+          </p>
+          {existingGameError ? (
+            <div className="mods-dialog-error" role="alert">
+              <strong>{errorTitle(existingGameError)}</strong>
+              <p>{existingGameError.message}</p>
+              {existingGameError.detail ? (
+                <details className="technical">
+                  <summary>Details</summary>
+                  <code>{existingGameError.detail}</code>
+                </details>
+              ) : null}
+            </div>
+          ) : null}
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="button secondary"
+              disabled={existingGameSubmitting}
+              onClick={() => {
+                setExistingGameDialog(null);
+                setExistingGameError(null);
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="button primary"
+              disabled={existingGameSubmitting || existingVersionLabel === ""}
+              onClick={() => void submitExistingImport()}
+            >
+              {existingGameSubmitting ? "Starting import…" : "Import"}
+            </button>
+          </div>
+        </ModalDialog>
       ) : null}
       {pendingDowngrade ? (
         <PlayerDataDialog

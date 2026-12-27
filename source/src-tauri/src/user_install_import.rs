@@ -848,10 +848,10 @@ pub(crate) struct UserImportContext<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct UserImportTarget {
-    executable_name: String,
-    bootstrapper_dll: Option<String>,
-    sideload_required: bool,
+pub(crate) struct UserImportTarget {
+    pub(crate) executable_name: String,
+    pub(crate) bootstrapper_dll: Option<String>,
+    pub(crate) sideload_required: bool,
 }
 
 fn resolve_user_import_target(
@@ -911,6 +911,17 @@ fn build_import_context<'a>(
     entry: &CatalogEntry,
     policy: &'a UserInstallPolicy,
 ) -> Result<UserImportContext<'a>, SessionCommandError> {
+    let target = resolve_user_import_target(entry, policy)?;
+    build_import_context_for_target(root, &entry.stable_id, &entry.version_text, policy, &target)
+}
+
+pub(crate) fn build_import_context_for_target<'a>(
+    root: &Path,
+    stable_id: &str,
+    version_text: &str,
+    policy: &'a UserInstallPolicy,
+    target: &UserImportTarget,
+) -> Result<UserImportContext<'a>, SessionCommandError> {
     let toolchain = crate::toolchain::load_toolchain_policy().map_err(|error| {
         SessionCommandError::new(
             "user_import_policy_invalid",
@@ -918,9 +929,8 @@ fn build_import_context<'a>(
             false,
         )
     })?;
-    let target = resolve_user_import_target(entry, policy)?;
     let special = policy
-        .special_runtime_for(&entry.stable_id, &entry.version_text)
+        .special_runtime_for(stable_id, version_text)
         .map_err(|error| SessionCommandError::new("user_import_policy_invalid", error, false))?;
     let bootstrapper = if special.is_none() {
         let resolved = crate::bootstrapper_updates::resolve_cached_bootstrapper(root, &toolchain)
@@ -1005,7 +1015,7 @@ fn build_import_context<'a>(
     })
 }
 
-fn path_for_compare(path: &Path) -> String {
+pub(crate) fn path_for_compare(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut text = resolved.to_string_lossy().replace('/', "\\");
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -1041,14 +1051,14 @@ fn source_reparse_error(relative: &Path) -> SessionCommandError {
     )
 }
 
-fn regular_directory(path: &Path) -> bool {
+pub(crate) fn regular_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| {
         metadata.file_type().is_dir()
             && !crate::file_ops::is_forbidden_link_reparse(path, &metadata)
     })
 }
 
-fn regular_file(path: &Path) -> bool {
+pub(crate) fn regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| {
         metadata.file_type().is_file()
             && !crate::file_ops::is_forbidden_link_reparse(path, &metadata)
@@ -1397,7 +1407,7 @@ fn copy_user_tree(
     Ok(())
 }
 
-fn verify_import_file(
+pub(crate) fn verify_import_file(
     path: &Path,
     expected_size: Option<u64>,
     expected_sha256: &str,
@@ -1452,7 +1462,10 @@ fn verify_import_file(
     Ok(size)
 }
 
-fn verify_import_tool(tool: &ImportToolInput, label: &str) -> Result<u64, SessionCommandError> {
+pub(crate) fn verify_import_tool(
+    tool: &ImportToolInput,
+    label: &str,
+) -> Result<u64, SessionCommandError> {
     verify_import_file(
         &tool.source,
         tool.expected_size,
@@ -1618,7 +1631,7 @@ fn verify_extracted_special_files(
     Ok(())
 }
 
-fn ensure_special_runtime_cache(
+pub(crate) fn ensure_special_runtime_cache(
     root: &Path,
     runtime: &SpecialRuntime,
     context: &UserImportContext<'_>,
@@ -1763,12 +1776,12 @@ pub struct UserInstallImportReceipt {
     pub manifest_sha256: String,
 }
 
-fn cleanup_work_directory(root: &Path, work_directory: &Path) {
+pub(crate) fn cleanup_work_directory(root: &Path, work_directory: &Path) {
     let _ = fs::remove_dir_all(work_directory);
     let _ = LauncherLayout::new(root).cleanup_empty_work();
 }
 
-fn ensure_user_import_disk_space(
+pub(crate) fn ensure_user_import_disk_space(
     root: &Path,
     source_bytes: u64,
 ) -> Result<(), SessionCommandError> {
@@ -2095,6 +2108,7 @@ pub(crate) fn execute_user_install_import(
             supported_languages: &entry.languages,
             supported_graphics_drivers: &entry.graphics_drivers,
             install_kind: INSTALL_KIND_USER_IMPORT,
+            sideload_required: None,
         };
         let manifest = crate::installed_manifest::write_staged_manifest_with_metadata(
             &staging,
@@ -2197,7 +2211,7 @@ fn special_archive_download(
     cache_relative_path(root, &archive.cache_file)
 }
 
-async fn download_special_runtime(
+pub(crate) async fn download_special_runtime(
     root: &Path,
     runtime: &SpecialRuntime,
     handle: &JobHandle,
@@ -4807,6 +4821,7 @@ mod tests {
             supported_languages: &languages,
             supported_graphics_drivers: &graphics,
             install_kind: INSTALL_KIND_USER_IMPORT,
+            sideload_required: None,
         };
         crate::installed_manifest::write_staged_manifest_with_metadata(
             &instance,

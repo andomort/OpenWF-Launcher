@@ -15,6 +15,7 @@ mod config_service;
 mod diagnostics;
 pub mod disk_space;
 pub mod download;
+mod existing_game_import;
 mod external_links;
 mod file_ops;
 pub mod firewall;
@@ -172,6 +173,9 @@ pub fn run() -> i32 {
             session_service::trash_player_data,
             player_data::get_player_data_compatibility,
             player_data::get_player_data_status,
+            player_data::pick_existing_database_folder,
+            player_data::inspect_existing_database_folder,
+            player_data::import_player_data_database,
             session_service::list_install_plans,
             prepare_service::list_acquisition_recipes,
             install_readiness::get_install_readiness,
@@ -203,6 +207,8 @@ pub fn run() -> i32 {
             user_install_import::pick_user_install_folder,
             user_install_import::start_user_install_import,
             user_install_import::install_optional_build_patch,
+            existing_game_import::inspect_existing_game_folder,
+            existing_game_import::start_existing_game_import,
             server_data::get_server_data_status,
             config_service::get_server_settings,
             config_service::save_server_settings,
@@ -230,6 +236,7 @@ pub fn run() -> i32 {
             launcher_location::restart_as_administrator,
             mod_manager::list_mod_library,
             mod_manager::pick_mod_file,
+            mod_manager::pick_mod_files,
             mod_manager::import_mod,
             mod_manager::trash_library_mod,
             mod_manager::get_instance_mods,

@@ -185,7 +185,7 @@ pub(crate) fn ensure_configured(paths: &AppPaths, action: &str) -> Result<(), Se
 
 /// Serialize session-guarded maintenance against jobs and live sessions.
 #[allow(clippy::too_many_arguments)]
-async fn acquire_session_idle_maintenance(
+pub(crate) async fn acquire_session_idle_maintenance(
     jobs: &JobManager,
     sessions: &SessionManager,
     jobs_code: &'static str,
@@ -4367,6 +4367,7 @@ mod tests {
             supported_languages: &languages,
             supported_graphics_drivers: &graphics,
             install_kind: crate::installed_manifest::INSTALL_KIND_USER_IMPORT,
+            sideload_required: None,
         };
         crate::installed_manifest::write_staged_manifest_with_metadata(
             &instance,
@@ -5084,6 +5085,7 @@ mod tests {
             supported_languages: &[],
             supported_graphics_drivers: &[],
             install_kind: crate::installed_manifest::INSTALL_KIND_CATALOG,
+            sideload_required: None,
         };
         crate::installed_manifest::write_staged_manifest_with_metadata(
             &instance,

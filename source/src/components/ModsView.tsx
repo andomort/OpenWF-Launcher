@@ -17,7 +17,7 @@ import {
   listModLibrary,
   normalizeError,
   openInstanceModFolder,
-  pickModFile,
+  pickModFiles,
   setBuiltInScriptAutoStart,
   setInstanceMods,
   trashLibraryMod,
@@ -29,6 +29,7 @@ import { ModalDialog } from "./ModalDialog";
 interface ActionMessage {
   title: string;
   error: CommandError;
+  lines?: string[];
 }
 
 const MAX_MANAGED_MOD_BYTES = 16 * 1024 * 1024;
@@ -634,12 +635,60 @@ export function ModsView({
     clearMessages();
     setPicking(true);
     try {
-      const picked: PickedModFile | null = await pickModFile("any");
-      if (picked) {
+      const picked: PickedModFile[] = await pickModFiles("any");
+      if (picked.length === 0) return;
+      if (picked.length === 1) {
+        const single = picked[0];
+        if (!single) return;
         setImportSelection({
-          kind: picked.kind,
-          sourcePath: picked.sourcePath,
-          fileName: picked.fileName,
+          kind: single.kind,
+          sourcePath: single.sourcePath,
+          fileName: single.fileName,
+        });
+        return;
+      }
+      const added: ModEntry[] = [];
+      const failures: { fileName: string; error: CommandError }[] = [];
+      for (const file of picked) {
+        try {
+          const entry = await importMod(
+            fileNameStem(file.fileName),
+            file.kind,
+            file.sourcePath,
+            null,
+            null,
+            null,
+          );
+          added.push(entry);
+        } catch (caught) {
+          failures.push({ fileName: file.fileName, error: normalizeError(caught) });
+        }
+      }
+      if (added.length > 0) {
+        setLibrary((current) => [...(current ?? []), ...added]);
+      }
+      if (failures.length === 0) {
+        setActionError(null);
+        setNotice(
+          `Added ${added.length} ${added.length === 1 ? "mod" : "mods"} to your library. Originals stayed untouched and nothing was enabled on any build.`,
+        );
+      } else {
+        setNotice(null);
+        setActionError({
+          title:
+            added.length > 0
+              ? `Added ${added.length} of ${picked.length} mods; some files could not be imported`
+              : "Couldn’t import the selected mods",
+          error: {
+            code: "mod_batch_import_partial",
+            message:
+              added.length > 0
+                ? `${added.length === 1 ? "1 mod was" : `${added.length} mods were`} added to your library without being enabled. The following files could not be imported:`
+                : "None of the selected files were added. The following files could not be imported:",
+            detail: null,
+            retryable: false,
+          },
+          lines: failures.map((failure) => `${failure.fileName}: ${failure.error.message}`),
         });
       }
     } catch (caught) {
@@ -977,6 +1026,13 @@ export function ModsView({
           <div>
             <strong>{actionError.title}</strong>
             <p>{actionError.error.message}</p>
+            {actionError.lines?.length ? (
+              <ul className="issue-list">
+                {actionError.lines.map((line, index) => (
+                  <li key={`${index}:${line}`}>{line}</li>
+                ))}
+              </ul>
+            ) : null}
             {actionError.error.detail ? (
               <details className="technical">
                 <summary>Details</summary>
@@ -1067,7 +1123,7 @@ export function ModsView({
               onClick={() => void beginImport()}
             >
               <span className="mods-import-plus" aria-hidden="true">+</span>
-              {picking ? "Choosing file…" : "Import mod"}
+              {picking ? "Importing…" : "Import mod"}
             </button>
             <button
               type="button"

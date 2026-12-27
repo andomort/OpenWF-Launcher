@@ -922,6 +922,7 @@ mod tests {
                 supported_languages: &[],
                 supported_graphics_drivers: &[],
                 install_kind: crate::installed_manifest::INSTALL_KIND_CATALOG,
+                sideload_required: None,
             },
             None,
         )

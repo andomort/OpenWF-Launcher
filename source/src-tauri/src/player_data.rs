@@ -7,16 +7,19 @@
 //! No snapshot is created automatically on an ordinary version switch.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::jobs::JobManager;
 use crate::layout::LauncherLayout;
 use crate::server_data::server_data_root;
-use crate::session_service::AppPaths;
+use crate::session_service::{AppPaths, SessionCommandError, SessionManager, ensure_configured};
 
 const SCHEMA_VERSION: u32 = 1;
 const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -24,6 +27,8 @@ pub const BACKUP_AND_CONTINUE: &str = "backupAndContinue";
 pub const CONTINUE_WITHOUT_BACKUP: &str = "continueWithoutBackup";
 const MAX_NAME_CHARS: usize = 96;
 const PLAYER_DATA_COPY_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DATABASE_SCAN_DEPTH: usize = 4;
+const MAX_DATABASE_SCAN_ENTRIES: usize = 20_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1695,6 +1700,722 @@ pub fn authorize_launch(
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingDatabaseCandidate {
+    pub source_dir: String,
+    pub relative_label: String,
+    pub size_bytes: u64,
+    pub modified_at_ms: u64,
+}
+
+fn database_import_error(
+    code: &'static str,
+    message: impl Into<String>,
+    retryable: bool,
+) -> PlayerDataError {
+    PlayerDataError::new(code, message, retryable)
+}
+
+fn active_database_path(root: &Path) -> PathBuf {
+    LauncherLayout::new(root).server_database_dir()
+}
+
+fn is_mongodb_database_directory(path: &Path) -> Result<bool, String> {
+    let entries =
+        fs::read_dir(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read entry in {}: {error}", path.display()))?;
+        let entry_path = entry.path();
+        let metadata = fs::symlink_metadata(&entry_path)
+            .map_err(|error| format!("inspect {}: {error}", entry_path.display()))?;
+        if crate::file_ops::is_forbidden_link_reparse(&entry_path, &metadata) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name == "wiredtiger"
+            || name == "storage.bson"
+            || (metadata.file_type().is_file() && name.ends_with(".wt"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn system_time_to_unix_ms(value: SystemTime) -> u64 {
+    value
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn measure_database_directory(
+    folder: &Path,
+    relative_label: &str,
+) -> Result<ExistingDatabaseCandidate, PlayerDataError> {
+    let root_metadata = fs::symlink_metadata(folder).map_err(|error| {
+        database_import_error(
+            "player_data_import_source_invalid",
+            format!("The selected database folder could not be inspected: {error}"),
+            false,
+        )
+        .with_detail(folder.display().to_string())
+    })?;
+    let mut modified_at_ms = root_metadata
+        .modified()
+        .map(system_time_to_unix_ms)
+        .unwrap_or(0);
+    let mut size_bytes = 0_u64;
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| {
+            database_import_error(
+                "player_data_import_source_unreadable",
+                format!("Could not read the database folder: {error}"),
+                false,
+            )
+            .with_detail(directory.display().to_string())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                database_import_error(
+                    "player_data_import_source_unreadable",
+                    format!("Could not read a database folder entry: {error}"),
+                    false,
+                )
+            })?;
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if crate::file_ops::is_forbidden_link_reparse(&path, &metadata) {
+                continue;
+            }
+            if let Ok(modified) = metadata.modified() {
+                modified_at_ms = modified_at_ms.max(system_time_to_unix_ms(modified));
+            }
+            if metadata.file_type().is_dir() {
+                pending.push(path);
+            } else if metadata.file_type().is_file() {
+                size_bytes = size_bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(ExistingDatabaseCandidate {
+        source_dir: folder.to_string_lossy().into_owned(),
+        relative_label: relative_label.to_owned(),
+        size_bytes,
+        modified_at_ms,
+    })
+}
+
+fn validate_database_source_root(
+    launcher_root: &Path,
+    folder_path: &Path,
+) -> Result<(), PlayerDataError> {
+    let source_text = folder_path.to_string_lossy();
+    if source_text.is_empty()
+        || source_text.contains('\0')
+        || source_text.chars().any(char::is_control)
+        || !folder_path.is_absolute()
+    {
+        return Err(database_import_error(
+            "player_data_import_source_invalid",
+            "Choose an absolute existing SpaceNinjaServer database folder.",
+            false,
+        ));
+    }
+    let metadata = fs::symlink_metadata(folder_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            database_import_error(
+                "player_data_import_source_missing",
+                "The selected database folder no longer exists.",
+                false,
+            )
+        } else {
+            database_import_error(
+                "player_data_import_source_invalid",
+                format!("The selected database folder could not be inspected: {error}"),
+                false,
+            )
+        }
+    })?;
+    if crate::file_ops::is_forbidden_link_reparse(folder_path, &metadata) {
+        return Err(database_import_error(
+            "player_data_import_reparse",
+            "The selected database folder is a shortcut, junction, symlink, or other reparse point. Choose the real folder.",
+            false,
+        )
+        .with_detail(folder_path.display().to_string()));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(database_import_error(
+            "player_data_import_source_invalid",
+            "Choose an existing SpaceNinjaServer database folder, not a file.",
+            false,
+        ));
+    }
+    let active_key =
+        crate::user_install_import::path_for_compare(&active_database_path(launcher_root));
+    let source_key = crate::user_install_import::path_for_compare(folder_path);
+    if source_key == active_key || source_key.starts_with(&format!("{active_key}\\")) {
+        return Err(database_import_error(
+            "player_data_import_protected",
+            "Choose the existing database outside OpenWF's active OpenWF-Core\\ServerData\\database folder.",
+            false,
+        )
+        .with_detail(folder_path.display().to_string()));
+    }
+    Ok(())
+}
+
+fn find_existing_database_candidates(
+    launcher_root: &Path,
+    picked_folder: &Path,
+) -> Result<Vec<(PathBuf, String)>, PlayerDataError> {
+    let direct_marker = is_mongodb_database_directory(picked_folder).map_err(|error| {
+        database_import_error(
+            "player_data_import_source_invalid",
+            "The selected folder could not be read.",
+            false,
+        )
+        .with_detail(error)
+    })?;
+    if direct_marker {
+        return Ok(vec![(picked_folder.to_path_buf(), ".".to_owned())]);
+    }
+    let active_key =
+        crate::user_install_import::path_for_compare(&active_database_path(launcher_root));
+    let mut found = Vec::new();
+    let mut pending = VecDeque::from([(picked_folder.to_path_buf(), 0_usize)]);
+    let mut visited_entries = 0_usize;
+    while let Some((directory, depth)) = pending.pop_front() {
+        if depth >= MAX_DATABASE_SCAN_DEPTH {
+            continue;
+        }
+        let entries = fs::read_dir(&directory).map_err(|error| {
+            database_import_error(
+                "player_data_import_source_unreadable",
+                format!("Could not scan {}: {error}", directory.display()),
+                false,
+            )
+        })?;
+        let mut child_directories = Vec::new();
+        for entry in entries {
+            visited_entries = visited_entries.saturating_add(1);
+            if visited_entries > MAX_DATABASE_SCAN_ENTRIES {
+                return Err(database_import_error(
+                    "player_data_import_scan_limit",
+                    "That folder contains too many entries to scan safely. Choose the specific database folder instead.",
+                    false,
+                ));
+            }
+            let entry = entry.map_err(|error| {
+                database_import_error(
+                    "player_data_import_source_unreadable",
+                    format!(
+                        "Could not inspect a folder entry in {}: {error}",
+                        directory.display()
+                    ),
+                    false,
+                )
+            })?;
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if crate::file_ops::is_forbidden_link_reparse(&path, &metadata)
+                || !metadata.file_type().is_dir()
+            {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case("node_modules") {
+                continue;
+            }
+            let path_key = crate::user_install_import::path_for_compare(&path);
+            if path_key == active_key || path_key.starts_with(&format!("{active_key}\\")) {
+                continue;
+            }
+            let marker = is_mongodb_database_directory(&path).map_err(|error| {
+                database_import_error(
+                    "player_data_import_source_unreadable",
+                    "A nested database candidate could not be inspected.",
+                    false,
+                )
+                .with_detail(error)
+            })?;
+            if marker {
+                let relative = path.strip_prefix(picked_folder).unwrap_or(&path);
+                let label = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\\");
+                found.push((path, label));
+            } else {
+                child_directories.push((path, depth + 1));
+            }
+        }
+        child_directories.sort_by(|left, right| {
+            left.0
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&right.0.to_string_lossy().to_ascii_lowercase())
+        });
+        pending.extend(child_directories);
+    }
+    found.sort_by(|left, right| {
+        left.1
+            .to_ascii_lowercase()
+            .cmp(&right.1.to_ascii_lowercase())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    Ok(found)
+}
+
+pub(crate) fn inspect_existing_database_folder_in_root(
+    launcher_root: &Path,
+    folder_path: &Path,
+) -> Result<Vec<ExistingDatabaseCandidate>, PlayerDataError> {
+    validate_database_source_root(launcher_root, folder_path)?;
+    let found = find_existing_database_candidates(launcher_root, folder_path)?;
+    if found.is_empty() {
+        return Err(database_import_error(
+            "player_data_database_not_found",
+            format!(
+                "No SpaceNinjaServer MongoDB database was found in that folder or its subfolders up to {MAX_DATABASE_SCAN_DEPTH} levels deep. Look for a folder containing WiredTiger, storage.bson, or .wt files."
+            ),
+            false,
+        ));
+    }
+    found
+        .into_iter()
+        .map(|(path, relative_label)| measure_database_directory(&path, &relative_label))
+        .collect()
+}
+
+fn validate_database_import_source(
+    launcher_root: &Path,
+    source_dir: &Path,
+) -> Result<(u64, u64), PlayerDataError> {
+    validate_database_source_root(launcher_root, source_dir)?;
+    let marker = is_mongodb_database_directory(source_dir).map_err(|error| {
+        database_import_error(
+            "player_data_import_source_invalid",
+            "The selected folder could not be inspected as a MongoDB database.",
+            false,
+        )
+        .with_detail(error)
+    })?;
+    if !marker {
+        return Err(database_import_error(
+            "player_data_import_source_not_database",
+            "The selected folder does not look like a SpaceNinjaServer MongoDB database. Choose a folder containing WiredTiger, storage.bson, or .wt files.",
+            false,
+        )
+        .with_detail(source_dir.display().to_string()));
+    }
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    let mut pending = vec![source_dir.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| {
+            database_import_error(
+                "player_data_import_source_unreadable",
+                format!("Could not read {}: {error}", directory.display()),
+                false,
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                database_import_error(
+                    "player_data_import_source_unreadable",
+                    format!(
+                        "Could not read an entry in {}: {error}",
+                        directory.display()
+                    ),
+                    false,
+                )
+            })?;
+            let path = entry.path();
+            let relative = path.strip_prefix(source_dir).unwrap_or(&path);
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                database_import_error(
+                    "player_data_import_source_unreadable",
+                    format!("Could not inspect {}: {error}", relative.display()),
+                    false,
+                )
+            })?;
+            if crate::file_ops::is_forbidden_link_reparse(&path, &metadata) {
+                return Err(database_import_error(
+                    "player_data_import_reparse",
+                    format!(
+                        "The selected database contains a shortcut, junction, symlink, or other reparse point at {}. OpenWF refuses links inside imported player data.",
+                        relative.display()
+                    ),
+                    false,
+                )
+                .with_detail(path.display().to_string()));
+            }
+            if metadata.file_type().is_dir() {
+                pending.push(path);
+            } else if metadata.file_type().is_file() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(metadata.len());
+            } else {
+                return Err(database_import_error(
+                    "player_data_import_source_invalid",
+                    format!(
+                        "The selected database contains a non-regular entry at {}.",
+                        relative.display()
+                    ),
+                    false,
+                ));
+            }
+        }
+    }
+    if files == 0 {
+        return Err(database_import_error(
+            "player_data_import_source_empty",
+            "The selected database folder contains no files to import.",
+            false,
+        ));
+    }
+    Ok((files, bytes))
+}
+
+fn copy_database_import_tree(source: &Path, staging: &Path) -> Result<(u64, u64), String> {
+    let mut pending = vec![(source.to_path_buf(), staging.to_path_buf())];
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    while let Some((from, to)) = pending.pop() {
+        let entries =
+            fs::read_dir(&from).map_err(|error| format!("read {}: {error}", from.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("read entry in {}: {error}", from.display()))?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+            if crate::file_ops::is_forbidden_link_reparse(&path, &metadata) {
+                return Err(format!("refusing to copy reparse point {}", path.display()));
+            }
+            let target = to.join(entry.file_name());
+            if metadata.file_type().is_dir() {
+                fs::create_dir_all(&target)
+                    .map_err(|error| format!("create {}: {error}", target.display()))?;
+                pending.push((path, target));
+            } else if metadata.file_type().is_file() {
+                let length = metadata.len();
+                let copied = fs::copy(&path, &target)
+                    .map_err(|error| format!("copy {}: {error}", path.display()))?;
+                if copied != length || fs::metadata(&target).map(|m| m.len()).ok() != Some(length) {
+                    return Err(format!("size mismatch while copying {}", path.display()));
+                }
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(length);
+            } else {
+                return Err(format!("unsupported entry type at {}", path.display()));
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn regular_or_missing_directory(path: &Path, label: &str) -> Result<bool, PlayerDataError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_dir()
+                || crate::file_ops::is_forbidden_link_reparse(path, &metadata)
+            {
+                return Err(database_import_error(
+                    "player_data_import_failed",
+                    format!("{label} is not a regular folder. Nothing was changed."),
+                    false,
+                )
+                .with_detail(path.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(database_import_error(
+            "player_data_import_failed",
+            format!("{label} could not be inspected: {error}. Nothing was changed."),
+            true,
+        )
+        .with_detail(path.display().to_string())),
+    }
+}
+
+pub(crate) fn import_player_data_database_in_root(
+    root: &Path,
+    source_dir: &Path,
+) -> Result<PlayerDataStatus, PlayerDataError> {
+    let (source_files, source_bytes) = validate_database_import_source(root, source_dir)?;
+    let layout = LauncherLayout::new(root);
+    let server_data = server_data_root(root);
+    let active_database = layout.server_database_dir();
+    let server_data_exists = regular_or_missing_directory(&server_data, "OpenWF-Core\\ServerData")?;
+    let active_database_exists =
+        regular_or_missing_directory(&active_database, "OpenWF-Core\\ServerData\\database")?;
+    let active_entries = if server_data_exists {
+        has_active_entries(&server_data).map_err(|error| {
+            database_import_error(
+                "player_data_import_failed",
+                "Current player data could not be inspected before importing. Nothing was changed.",
+                true,
+            )
+            .with_detail(format!("read {}: {error}", server_data.display()))
+        })?
+    } else {
+        false
+    };
+    let active_bytes = if active_entries {
+        measure_snapshot_tree(&server_data)
+            .map_err(|error| {
+                database_import_error(
+                    "player_data_import_failed",
+                    "Current player data could not be measured before importing. Nothing was changed.",
+                    true,
+                )
+                .with_detail(error)
+            })?
+            .1
+    } else {
+        0
+    };
+    ensure_player_data_copy_space(
+        root,
+        source_bytes.saturating_add(active_bytes),
+        "import a player database",
+    )?;
+    let previous_usage = load_usage(root)?;
+    let backup = if active_entries {
+        Some(create_snapshot_copy(
+            root,
+            "before_database_import",
+            "Before database import".to_owned(),
+            None,
+            previous_usage.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let core = layout.core_dir();
+    if !regular_or_missing_directory(&core, "OpenWF-Core")? {
+        fs::create_dir_all(&core).map_err(|error| {
+            database_import_error(
+                "player_data_import_failed",
+                format!("The OpenWF-Core folder could not be created: {error}"),
+                true,
+            )
+        })?;
+    }
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let staging = core.join(format!(".ServerData.database-import-{timestamp}.partial"));
+    if staging.exists() {
+        return Err(database_import_error(
+            "player_data_import_failed",
+            "A previous database import staging folder is in the way.",
+            true,
+        )
+        .with_detail(staging.display().to_string()));
+    }
+    fs::create_dir(&staging).map_err(|error| {
+        database_import_error(
+            "player_data_import_failed",
+            format!("The imported database copy could not be prepared: {error}"),
+            true,
+        )
+        .with_detail(staging.display().to_string())
+    })?;
+    let mut staging_guard = RestoreStagingGuard::new(&staging);
+    let (files, bytes) = copy_database_import_tree(source_dir, &staging).map_err(|error| {
+        database_import_error(
+            "player_data_import_failed",
+            "The selected database could not be copied. The active database was not changed.",
+            true,
+        )
+        .with_detail(format!("{}: {error}", staging.display()))
+    })?;
+    if files != source_files || bytes != source_bytes {
+        return Err(database_import_error(
+            "player_data_import_source_changed",
+            "The selected database changed while it was being copied. Close any program using it, then try again. The active database was not changed.",
+            true,
+        )
+        .with_detail(format!(
+            "expected source {} files / {} bytes, copied {} files / {} bytes",
+            source_files, source_bytes, files, bytes
+        )));
+    }
+    let copied_marker = is_mongodb_database_directory(&staging).map_err(|error| {
+        database_import_error(
+            "player_data_import_failed",
+            "The staged database copy could not be inspected.",
+            true,
+        )
+        .with_detail(error)
+    })?;
+    if !copied_marker {
+        return Err(database_import_error(
+            "player_data_import_source_changed",
+            "The selected folder no longer looks like a MongoDB database. The active database was not changed.",
+            false,
+        ));
+    }
+    if !server_data_exists {
+        fs::create_dir_all(&server_data).map_err(|error| {
+            database_import_error(
+                "player_data_import_failed",
+                format!("The ServerData folder could not be created: {error}"),
+                true,
+            )
+        })?;
+    }
+    regular_or_missing_directory(&active_database, "OpenWF-Core\\ServerData\\database")?;
+    let rollback_directory = if active_database_exists {
+        let hidden = hidden_staging_folder(&server_data, "database-before-import");
+        fs::rename(&active_database, &hidden).map_err(|error| {
+            database_import_error(
+                "player_data_import_failed",
+                "The previous active database could not be moved aside. Nothing was replaced.",
+                true,
+            )
+            .with_detail(format!(
+                "{} -> {}: {error}",
+                active_database.display(),
+                hidden.display()
+            ))
+        })?;
+        Some(hidden)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&staging, &active_database) {
+        let rollback = match &rollback_directory {
+            Some(hidden) => fs::rename(hidden, &active_database).map_err(|error| error.to_string()),
+            None => Ok(()),
+        };
+        let restored = rollback.is_ok();
+        if rollback.is_ok() {
+            // The armed guard removes the imported staging copy on return.
+        } else {
+            staging_guard.disarm();
+        }
+        return Err(database_import_error(
+            "player_data_import_failed",
+            if restored {
+                "The imported database could not be activated. The previous active database was restored."
+            } else {
+                "The imported database could not be activated and the previous active database could not be restored automatically. Recovery folders were preserved."
+            },
+            true,
+        )
+        .with_detail(format!(
+            "{} -> {}: {error}; rollback: {rollback:?}; staging: {}; previous: {:?}",
+            staging.display(),
+            active_database.display(),
+            staging.display(),
+            rollback_directory
+        )));
+    }
+    staging_guard.disarm();
+    if let Some(hidden) = rollback_directory
+        && backup.is_some()
+    {
+        discard_staging(&hidden);
+    }
+    player_data_status_for_root(root)
+}
+
+#[tauri::command]
+pub async fn pick_existing_database_folder(
+    window: tauri::Window,
+) -> Result<Option<String>, SessionCommandError> {
+    let Some(selected) = rfd::AsyncFileDialog::new()
+        .set_title("Choose existing SpaceNinjaServer database folder")
+        .set_parent(&window)
+        .pick_folder()
+        .await
+    else {
+        return Ok(None);
+    };
+    Ok(Some(selected.path().to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn inspect_existing_database_folder(
+    folder_path: String,
+    paths: State<'_, Arc<AppPaths>>,
+) -> Result<Vec<ExistingDatabaseCandidate>, SessionCommandError> {
+    let root = paths.root();
+    tokio::task::spawn_blocking(move || {
+        inspect_existing_database_folder_in_root(&root, Path::new(&folder_path))
+    })
+    .await
+    .map_err(|error| {
+        SessionCommandError::new(
+            "player_data_import_failed",
+            format!("Inspecting the existing database folder stopped unexpectedly: {error}"),
+            true,
+        )
+    })?
+    .map_err(Into::into)
+}
+
+pub(crate) async fn import_player_data_database_with(
+    paths: &AppPaths,
+    jobs: &JobManager,
+    sessions: &SessionManager,
+    source_dir: PathBuf,
+) -> Result<PlayerDataStatus, SessionCommandError> {
+    ensure_configured(paths, "importing a player database")?;
+    sessions.reap_exited_game().await;
+    let _maintenance = crate::session_service::acquire_session_idle_maintenance(
+        jobs,
+        sessions,
+        "player_data_jobs_active",
+        "Wait for the active job to finish before importing a player database.",
+        "player_data_in_use",
+        "Stop OpenWF before importing a player database.",
+        "player_data_busy",
+        "Another update, repair, or maintenance operation is already running.",
+    )
+    .await?;
+    let root = paths.root();
+    tokio::task::spawn_blocking(move || import_player_data_database_in_root(&root, &source_dir))
+        .await
+        .map_err(|error| {
+            SessionCommandError::new(
+                "player_data_import_failed",
+                format!("The player database import stopped unexpectedly: {error}"),
+                true,
+            )
+        })?
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn import_player_data_database(
+    source_dir: String,
+    paths: State<'_, Arc<AppPaths>>,
+    jobs: State<'_, Arc<JobManager>>,
+    sessions: State<'_, Arc<SessionManager>>,
+) -> Result<PlayerDataStatus, SessionCommandError> {
+    import_player_data_database_with(
+        paths.as_ref(),
+        jobs.inner().as_ref(),
+        sessions.inner().as_ref(),
+        PathBuf::from(source_dir),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2314,5 +3035,322 @@ mod tests {
         assert!(detail.contains(r"root=C:\OpenWFTest"));
         assert!(error.message.contains("restore player data"));
         assert!(error.message.contains("Not enough free disk space"));
+    }
+
+    fn write_external_database(directory: &Path, marker_name: &str, marker: &[u8], data: &[u8]) {
+        fs::create_dir_all(directory.join("nested")).unwrap();
+        fs::write(directory.join(marker_name), marker).unwrap();
+        fs::write(directory.join("collection.wt"), data).unwrap();
+        fs::write(directory.join("nested").join("journal"), b"nested-journal").unwrap();
+    }
+
+    fn database_snapshot_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut pending = vec![root.to_path_buf()];
+        let mut snapshot = std::collections::BTreeMap::new();
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                if metadata.file_type().is_dir() {
+                    pending.push(path);
+                } else if metadata.file_type().is_file() {
+                    snapshot.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        snapshot
+    }
+
+    #[test]
+    fn inspect_database_finds_direct_nested_and_multiple_candidates_and_skips_links() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        fs::create_dir_all(&launcher).unwrap();
+        let direct = temp.path().join("external").join("direct-db");
+        write_external_database(&direct, "storage.bson", b"bson", b"direct-wt");
+        let candidates = inspect_existing_database_folder_in_root(&launcher, &direct).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].source_dir, direct.to_string_lossy());
+        assert_eq!(candidates[0].relative_label, ".");
+        assert_eq!(
+            candidates[0].size_bytes,
+            (b"bson".len() + b"direct-wt".len() + b"nested-journal".len()) as u64
+        );
+        assert!(candidates[0].modified_at_ms > 0);
+
+        let manual = temp.path().join("external").join("manual-sns");
+        write_external_database(
+            &manual.join("ServerData").join("database"),
+            "WiredTiger",
+            b"marker",
+            b"serverdata-wt",
+        );
+        write_external_database(&manual.join("data").join("db"), "one.wt", b"wt", b"alt-wt");
+        write_external_database(
+            &manual.join("node_modules").join("fake-db"),
+            "storage.bson",
+            b"ignored",
+            b"ignored",
+        );
+        let outside = temp.path().join("external").join("linked-db");
+        write_external_database(&outside, "storage.bson", b"linked", b"linked");
+        let link = manual.join("linked");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction fixture must be created");
+        let candidates = inspect_existing_database_folder_in_root(&launcher, &manual).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].relative_label, r"data\db");
+        assert_eq!(candidates[1].relative_label, r"ServerData\database");
+        fs::remove_dir(&link).unwrap();
+
+        let empty = temp.path().join("external").join("empty");
+        fs::create_dir_all(empty.join("docs")).unwrap();
+        fs::write(empty.join("docs").join("readme.txt"), b"not a db").unwrap();
+        let error = inspect_existing_database_folder_in_root(&launcher, &empty)
+            .expect_err("no database must fail clearly");
+        assert_eq!(error.code, "player_data_database_not_found");
+    }
+
+    #[test]
+    fn inspect_database_refuses_active_database_and_reparse_roots() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        seed_active(&launcher, "44.1.4.1");
+        let active = active_database_path(&launcher);
+        let error = inspect_existing_database_folder_in_root(&launcher, &active)
+            .expect_err("active database is protected");
+        assert_eq!(error.code, "player_data_import_protected");
+
+        let real = temp.path().join("real-db");
+        write_external_database(&real, "storage.bson", b"bson", b"real");
+        let link = temp.path().join("linked-root");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction fixture must be created");
+        let error = inspect_existing_database_folder_in_root(&launcher, &link)
+            .expect_err("reparse root must be refused");
+        assert_eq!(error.code, "player_data_import_reparse");
+        fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn database_import_backs_up_active_data_first_preserves_source_and_swaps_database() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        seed_active(&launcher, "old-data");
+        record_successful_launch(&launcher, "44.1.4.1").expect("record launch");
+        let source = temp.path().join("external-sns").join("database");
+        write_external_database(&source, "storage.bson", b"imported-bson", b"new-data");
+        let source_before = database_snapshot_tree(&source);
+
+        let status = import_player_data_database_in_root(&launcher, &source)
+            .expect("database import succeeds");
+        assert_eq!(
+            fs::read(
+                server_data_root(&launcher)
+                    .join("database")
+                    .join("collection.wt")
+            )
+            .unwrap(),
+            b"new-data"
+        );
+        assert_eq!(
+            fs::read(
+                server_data_root(&launcher)
+                    .join("database")
+                    .join("nested")
+                    .join("journal")
+            )
+            .unwrap(),
+            b"nested-journal"
+        );
+        assert_eq!(
+            fs::read(server_data_root(&launcher).join("config.json")).unwrap(),
+            b"{\"test\":true}\n",
+            "other active ServerData files stay intact"
+        );
+        assert_eq!(
+            database_snapshot_tree(&source),
+            source_before,
+            "source database stays byte-for-byte untouched"
+        );
+        assert_eq!(status.saved.len(), 1);
+        let backup = &status.saved[0];
+        assert_eq!(backup.kind, "before_database_import");
+        assert_eq!(backup.name, "Before database import");
+        assert_eq!(
+            fs::read(
+                snapshot_data_path(&launcher, &backup.id)
+                    .join("database")
+                    .join("collection.wt")
+            )
+            .unwrap(),
+            b"old-data",
+            "automatic backup contains the previous active database"
+        );
+        assert!(
+            snapshot_data_path(&launcher, &backup.id)
+                .join("config.json")
+                .is_file()
+        );
+        let active = status.active.expect("usage history stays recorded");
+        assert_eq!(active.newest_version, "44.1.4.1");
+        assert_eq!(
+            get_compatibility(&launcher, "44.1.4.1")
+                .expect("compatibility")
+                .relation,
+            VersionRelation::Same
+        );
+        let leftovers: Vec<String> = fs::read_dir(LauncherLayout::new(&launcher).core_dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".ServerData.database-import-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leaked: {leftovers:?}");
+        let rollback_leftovers: Vec<String> = fs::read_dir(server_data_root(&launcher))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".database-before-import-"))
+            .collect();
+        assert!(
+            rollback_leftovers.is_empty(),
+            "rollback copy leaked: {rollback_leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn database_import_without_active_data_creates_only_staging_commit_and_no_backup() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        fs::create_dir_all(&launcher).unwrap();
+        let source = temp.path().join("external-sns").join("database");
+        write_external_database(&source, "storage.bson", b"imported-bson", b"fresh-data");
+        let before = database_snapshot_tree(&source);
+        let status = import_player_data_database_in_root(&launcher, &source).expect("clean import");
+        assert!(status.saved.is_empty());
+        assert!(status.active.is_none());
+        assert_eq!(
+            fs::read(active_database_path(&launcher).join("collection.wt")).unwrap(),
+            b"fresh-data"
+        );
+        assert_eq!(database_snapshot_tree(&source), before);
+    }
+
+    #[test]
+    fn database_import_refuses_reparse_points_and_launcher_active_database_source() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        seed_active(&launcher, "old-data");
+        let old_bytes = fs::read(active_database_path(&launcher).join("collection.wt")).unwrap();
+        let source = temp.path().join("external-db");
+        write_external_database(&source, "storage.bson", b"bson", b"new-data");
+        let outside = temp.path().join("outside-junction-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"external data").unwrap();
+        let junction = source.join("nested").join("linked");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction fixture must be created");
+        let error = import_player_data_database_in_root(&launcher, &source)
+            .expect_err("reparse point must be refused");
+        assert_eq!(error.code, "player_data_import_reparse");
+        assert_eq!(
+            fs::read(active_database_path(&launcher).join("collection.wt")).unwrap(),
+            old_bytes
+        );
+        assert!(list_saved(&launcher).unwrap().is_empty());
+        assert_eq!(
+            fs::read(outside.join("keep.txt")).unwrap(),
+            b"external data"
+        );
+        fs::remove_dir(&junction).unwrap();
+
+        let active_source = active_database_path(&launcher);
+        let error = import_player_data_database_in_root(&launcher, &active_source)
+            .expect_err("active database is not a valid import source");
+        assert_eq!(error.code, "player_data_import_protected");
+        let link_root = temp.path().join("linked-db-root");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_root)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction fixture must be created");
+        let error = import_player_data_database_in_root(&launcher, &link_root)
+            .expect_err("reparse root must be refused");
+        assert_eq!(error.code, "player_data_import_reparse");
+        fs::remove_dir(&link_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn database_import_command_guard_refuses_active_session_and_active_jobs() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        seed_active(&launcher, "old-data");
+        let source = temp.path().join("external-db");
+        write_external_database(&source, "storage.bson", b"bson", b"new-data");
+        let paths = AppPaths::new(launcher.clone(), false);
+        let jobs = JobManager::new();
+        let sessions = SessionManager::new();
+        sessions.mark_starting_for_test("occupied-session");
+        let error = import_player_data_database_with(&paths, &jobs, &sessions, source.clone())
+            .await
+            .expect_err("active session must block import");
+        assert_eq!(error.code, "player_data_in_use");
+        assert_eq!(
+            fs::read(active_database_path(&launcher).join("collection.wt")).unwrap(),
+            b"old-data"
+        );
+        assert!(list_saved(&launcher).unwrap().is_empty());
+
+        let sessions = SessionManager::new();
+        let job = jobs.create("prepare", "44.1.4.1");
+        let error = import_player_data_database_with(&paths, &jobs, &sessions, source.clone())
+            .await
+            .expect_err("active job must block import");
+        assert_eq!(error.code, "player_data_jobs_active");
+        job.succeed(serde_json::json!({}), "done");
+        assert_eq!(
+            fs::read(active_database_path(&launcher).join("collection.wt")).unwrap(),
+            b"old-data"
+        );
+        assert!(list_saved(&launcher).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn database_import_command_guard_refuses_unconfigured_launcher() {
+        let temp = tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().to_path_buf(), true);
+        let jobs = JobManager::new();
+        let sessions = SessionManager::new();
+        let error = import_player_data_database_with(
+            &paths,
+            &jobs,
+            &sessions,
+            temp.path().join("database"),
+        )
+        .await
+        .expect_err("unconfigured launcher must fail before import");
+        assert_eq!(error.code, "runtime_not_ready");
     }
 }

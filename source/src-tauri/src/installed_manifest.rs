@@ -25,6 +25,7 @@ const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_EXECUTABLE_NAME: &str = openwf_core::recipes::GAME_EXECUTABLE;
 pub const INSTALL_KIND_CATALOG: &str = "catalogInstall";
 pub const INSTALL_KIND_USER_IMPORT: &str = "userInstallationImport";
+pub const INSTALL_KIND_EXISTING_GAME: &str = "existingGameImport";
 const MAX_REPORTED_ISSUES: usize = 100;
 const MAX_RESTRICTED_VALUES: usize = 64;
 
@@ -295,6 +296,9 @@ pub struct ManifestWriteMetadata<'a> {
     pub supported_languages: &'a [String],
     pub supported_graphics_drivers: &'a [String],
     pub install_kind: &'a str,
+    /// Explicit override for imports whose target label is not a catalog version.
+    /// `None` keeps the version-derived capability rule for normal installs.
+    pub sideload_required: Option<bool>,
 }
 
 /// Installer entry point: permits a registry-verified no-Bootstrapper target
@@ -315,6 +319,7 @@ pub fn write_staged_manifest_with_options(
         supported_languages: &[],
         supported_graphics_drivers: &[],
         install_kind: INSTALL_KIND_CATALOG,
+        sideload_required: None,
     };
     write_staged_manifest_with_metadata(
         staged_directory,
@@ -381,9 +386,10 @@ pub fn write_staged_manifest_with_metadata(
         schema_version: SCHEMA_VERSION,
         catalog_id: catalog_id.to_owned(),
         target_version: target_version.to_owned(),
-        sideload_required: openwf_core::recipes::capabilities_for_game_version(target_version)
-            .sideload_required
-            == Some(true),
+        sideload_required: metadata.sideload_required.unwrap_or(
+            openwf_core::recipes::capabilities_for_game_version(target_version).sideload_required
+                == Some(true),
+        ),
         bootstrapper_dll: bootstrapper_dll.map(str::to_owned),
         executable_name: metadata.executable_name.to_owned(),
         supported_languages: metadata.supported_languages.to_vec(),
@@ -449,6 +455,7 @@ fn validate_manifest(
     }
     if manifest.install_kind != INSTALL_KIND_CATALOG
         && manifest.install_kind != INSTALL_KIND_USER_IMPORT
+        && manifest.install_kind != INSTALL_KIND_EXISTING_GAME
     {
         return Err(InstalledManifestError::Invalid(format!(
             "unsupported installKind {:?}",
@@ -460,6 +467,11 @@ fn validate_manifest(
     {
         return Err(InstalledManifestError::Invalid(
             "userInstallationImport provenance requires a user-installation catalog row".to_owned(),
+        ));
+    }
+    if manifest.install_kind == INSTALL_KIND_EXISTING_GAME && manifest.catalog_id.is_empty() {
+        return Err(InstalledManifestError::Invalid(
+            "existingGameImport provenance requires a catalog or custom identifier".to_owned(),
         ));
     }
     validate_supported_values("supportedLanguages", &manifest.supported_languages)?;
