@@ -5,7 +5,8 @@
 //! functions are the Rust boundary that a later Tauri command will wrap.
 
 use std::fs;
-use std::os::windows::io::AsRawHandle;
+use std::io;
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child as GameChild, Command as GameCommand, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use thiserror::Error;
 use tokio::process::{Child as ServerChild, Command as ServerCommand};
 use tokio::time::Instant;
 
+use crate::hidden_console::CtrlCStatus;
 use crate::layout::LauncherLayout;
 use crate::live_guard::{describe_running_warframes, running_external_warframe_processes};
 use crate::log_rotation::{RotatingLog, pump_reader_to_logs, wait_for_pump};
@@ -27,6 +29,7 @@ use crate::server_data::SERVER_CONFIG_ARGUMENT;
 
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+pub const GRACEFUL_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSOLE_VIEWER_SCRIPT: &str = r#"param([Parameter(Mandatory=$true)][string]$LogPath)
 $Host.UI.RawUI.WindowTitle = 'SpaceNinjaServer - OpenWF'
 Add-Type -TypeDefinition @'
@@ -141,6 +144,266 @@ impl Drop for ServerFallbackGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServerExit {
+    code: Option<i32>,
+}
+
+impl ServerExit {
+    fn code(self) -> Option<i32> {
+        self.code
+    }
+}
+
+type ServerPipe = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+/// A launcher-owned SpaceNinjaServer child. Production launches use a hidden
+/// Win32 console so the process can receive CTRL_C_EVENT without showing a
+/// window; tests use a Tokio child directly.
+#[derive(Debug)]
+pub(crate) enum ServerProcess {
+    #[cfg(windows)]
+    Hidden(crate::hidden_console::ConsoleProcess),
+    #[cfg(any(test, not(windows)))]
+    Tokio(Box<ServerChild>),
+}
+
+impl ServerProcess {
+    fn spawn_hidden_console<I, S>(
+        executable: &Path,
+        arguments: I,
+        current_directory: &Path,
+    ) -> io::Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        #[cfg(windows)]
+        {
+            crate::hidden_console::spawn_hidden_console(executable, arguments, current_directory)
+                .map(Self::Hidden)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut command = ServerCommand::new(executable);
+            command
+                .args(arguments)
+                .current_dir(current_directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn().map(Self::from_tokio)
+        }
+    }
+
+    #[cfg(any(test, not(windows)))]
+    pub(crate) fn from_tokio(child: ServerChild) -> Self {
+        Self::Tokio(Box::new(child))
+    }
+
+    pub(crate) fn id(&self) -> Option<u32> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => Some(process.id()),
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => child.id(),
+        }
+    }
+
+    pub(crate) fn raw_handle(&self) -> Option<RawHandle> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => Some(process.raw_handle()),
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => child.raw_handle(),
+        }
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ServerPipe> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => process
+                .take_stdout()
+                .map(|file| Box::new(tokio::fs::File::from_std(file)) as ServerPipe),
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => child.stdout.take().map(|pipe| Box::new(pipe) as ServerPipe),
+        }
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<ServerPipe> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => process
+                .take_stderr()
+                .map(|file| Box::new(tokio::fs::File::from_std(file)) as ServerPipe),
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => child.stderr.take().map(|pipe| Box::new(pipe) as ServerPipe),
+        }
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ServerExit>> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => Ok(process
+                .try_wait()?
+                .map(|code| ServerExit { code: Some(code) })),
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => Ok(child.try_wait()?.map(|status| ServerExit {
+                code: status.code(),
+            })),
+        }
+    }
+
+    pub(crate) async fn kill(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => process.terminate(),
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => child.kill().await,
+        }
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ServerExit> {
+        match self {
+            #[cfg(windows)]
+            Self::Hidden(process) => loop {
+                if let Some(code) = process.try_wait()? {
+                    return Ok(ServerExit { code: Some(code) });
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            },
+            #[cfg(any(test, not(windows)))]
+            Self::Tokio(child) => {
+                let status = child.wait().await?;
+                Ok(ServerExit {
+                    code: status.code(),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(any(test, not(windows)))]
+impl From<ServerChild> for ServerProcess {
+    fn from(child: ServerChild) -> Self {
+        Self::from_tokio(child)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerShutdownOutcome {
+    Graceful,
+    Forced,
+}
+
+async fn graceful_shutdown_server_with<F>(
+    server: &mut ServerProcess,
+    timeout: Duration,
+    signal: F,
+) -> ServerShutdownOutcome
+where
+    F: FnOnce(u32) -> io::Result<CtrlCStatus>,
+{
+    match server.try_wait() {
+        Ok(Some(_)) => return ServerShutdownOutcome::Graceful,
+        Ok(None) => {}
+        Err(error) => {
+            let detail = error.to_string();
+            crate::launcher_log::record_process(
+                "WARN",
+                "server.shutdown_status_failed",
+                &[("error", detail.as_str())],
+            );
+            return ServerShutdownOutcome::Forced;
+        }
+    }
+    let Some(pid) = server.id() else {
+        return ServerShutdownOutcome::Forced;
+    };
+    let pid_text = pid.to_string();
+    let signalled = match signal(pid) {
+        Ok(CtrlCStatus::Sent) => true,
+        Ok(CtrlCStatus::SkippedLauncherHasConsole) => {
+            crate::launcher_log::record_process(
+                "INFO",
+                "server.graceful_shutdown_skipped",
+                &[
+                    ("pid", pid_text.as_str()),
+                    ("reason", "launcher_has_console"),
+                ],
+            );
+            false
+        }
+        Err(error) => {
+            let detail = error.to_string();
+            crate::launcher_log::record_process(
+                "WARN",
+                "server.graceful_shutdown_signal_failed",
+                &[("pid", pid_text.as_str()), ("error", detail.as_str())],
+            );
+            false
+        }
+    };
+    if !signalled {
+        return ServerShutdownOutcome::Forced;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match server.try_wait() {
+            Ok(Some(_)) => return ServerShutdownOutcome::Graceful,
+            Ok(None) => {}
+            Err(error) => {
+                let detail = error.to_string();
+                crate::launcher_log::record_process(
+                    "WARN",
+                    "server.shutdown_status_failed",
+                    &[("error", detail.as_str())],
+                );
+                break;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
+    }
+    if matches!(server.try_wait(), Ok(Some(_))) {
+        return ServerShutdownOutcome::Graceful;
+    }
+
+    let timeout_text = timeout.as_secs_f64().to_string();
+    crate::launcher_log::record_process(
+        "WARN",
+        "server.graceful_shutdown_timeout",
+        &[
+            ("pid", pid_text.as_str()),
+            ("timeout_seconds", timeout_text.as_str()),
+            ("fallback", "forced_termination"),
+        ],
+    );
+    ServerShutdownOutcome::Forced
+}
+
+async fn shutdown_server_with<F>(
+    server: &mut ServerProcess,
+    job: ProcessJob,
+    timeout: Duration,
+    signal: F,
+) -> ServerShutdownOutcome
+where
+    F: FnOnce(u32) -> io::Result<CtrlCStatus>,
+{
+    let outcome = graceful_shutdown_server_with(server, timeout, signal).await;
+    // Drop the ownership job only after the graceful wait has finished. The
+    // explicit kill/wait is a second safety net for any still-running child.
+    drop(job);
+    let _ = server.kill().await;
+    let _ = server.wait().await;
+    outcome
+}
+
 /// A launched game and its private local server, or a standalone local server
 /// with no game child. The caller owns every child process.
 #[derive(Debug)]
@@ -149,7 +412,7 @@ pub struct ManagedLaunch {
     /// Separate ownership job for the game tree. Keeping it apart from the
     /// server job lets "Stop game (keep server)" terminate only Warframe.
     game_job: Option<ProcessJob>,
-    server: Option<ServerChild>,
+    server: Option<ServerProcess>,
     /// PowerShell Get-Content viewer for the server log in visible-console mode.
     console_viewer: Option<ServerChild>,
     /// Live combined server output log used by the console viewer.
@@ -260,10 +523,25 @@ impl ManagedLaunch {
         self.started_at.elapsed()
     }
 
-    /// Best-effort cancellation for a failed test/temporary session. The game
-    /// here is the exact child spawned by this call, never a discovered process.
-    /// Production shutdown should additionally own server trees in a Job Object.
+    /// Stop the game first, then request a bounded graceful SpaceNinjaServer
+    /// shutdown before dropping the ownership job and forcing cleanup.
     pub async fn stop(self) {
+        let _ = self
+            .stop_with_server_shutdown(
+                GRACEFUL_SERVER_SHUTDOWN_TIMEOUT,
+                crate::hidden_console::request_ctrl_c,
+            )
+            .await;
+    }
+
+    async fn stop_with_server_shutdown<F>(
+        self,
+        timeout: Duration,
+        signal: F,
+    ) -> ServerShutdownOutcome
+    where
+        F: FnOnce(u32) -> io::Result<CtrlCStatus>,
+    {
         let ManagedLaunch {
             game,
             game_job,
@@ -274,20 +552,20 @@ impl ManagedLaunch {
             _job: job,
             ..
         } = self;
-        // Terminate every process in the job before waiting for pipe EOF.
-        // Descendants inherit the log pipes, so a live job would otherwise
-        // keep the pumps open and stall shutdown.
-        drop(job);
-        drop(game_job);
         if let Some(mut game) = game {
             let _ = game.try_wait();
             let _ = game.kill();
             let _ = tokio::task::spawn_blocking(move || game.wait()).await;
         }
-        if let Some(mut server) = server {
-            let _ = server.kill().await;
-            let _ = server.wait().await;
-        }
+        drop(game_job);
+        let outcome = if let Some(mut server) = server {
+            shutdown_server_with(&mut server, job, timeout, signal).await
+        } else {
+            drop(job);
+            ServerShutdownOutcome::Graceful
+        };
+        // Clean up the console viewer and log pumps after the server and job
+        // so inherited pipe handles are closed and the pumps cannot hang.
         if let Some(mut viewer) = console_viewer.take() {
             let _ = viewer.kill().await;
             let _ = viewer.wait().await;
@@ -296,6 +574,7 @@ impl ManagedLaunch {
             wait_for_pump(task).await;
         }
         drop(fallback_guard);
+        outcome
     }
 
     fn console_viewer_running(&mut self) -> bool {
@@ -390,11 +669,12 @@ impl ManagedLaunch {
 }
 
 #[cfg(test)]
-pub(crate) fn test_managed_launch(
+pub(crate) fn test_managed_launch<S: Into<ServerProcess>>(
     game: GameChild,
-    server: ServerChild,
+    server: S,
     viewer: Option<ServerChild>,
 ) -> ManagedLaunch {
+    let server = server.into();
     let game_job = ProcessJob::kill_on_close().expect("test game job");
     game_job
         .assign(game.as_raw_handle())
@@ -454,7 +734,8 @@ pub(crate) fn test_client_only_launch(game: GameChild) -> ManagedLaunch {
 }
 
 #[cfg(test)]
-pub(crate) fn test_server_only_launch(server: ServerChild) -> ManagedLaunch {
+pub(crate) fn test_server_only_launch<S: Into<ServerProcess>>(server: S) -> ManagedLaunch {
+    let server = server.into();
     let job = ProcessJob::kill_on_close().expect("test process job");
     job.assign(server.raw_handle().expect("test server handle"))
         .expect("assign test server process");
@@ -480,9 +761,9 @@ pub(crate) fn test_server_only_launch(server: ServerChild) -> ManagedLaunch {
 }
 
 #[cfg(test)]
-pub(crate) fn test_attached_game_launch(
+pub(crate) fn test_attached_game_launch<S: Into<ServerProcess>>(
     game: GameChild,
-    server: ServerChild,
+    server: S,
     viewer: Option<ServerChild>,
     console_log_path: Option<PathBuf>,
 ) -> ManagedLaunch {
@@ -1208,7 +1489,7 @@ pub async fn attach_game_to_existing_server(
 
 struct StartedServer {
     job: ProcessJob,
-    server: ServerChild,
+    server: ServerProcess,
     console_viewer: Option<ServerChild>,
     console_log_path: PathBuf,
     log_pumps: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
@@ -1227,9 +1508,13 @@ impl StartedServer {
             log_pumps,
             ..
         } = self;
-        drop(job);
-        let _ = server.kill().await;
-        let _ = server.wait().await;
+        let _ = shutdown_server_with(
+            &mut server,
+            job,
+            GRACEFUL_SERVER_SHUTDOWN_TIMEOUT,
+            crate::hidden_console::request_ctrl_c,
+        )
+        .await;
         if let Some(mut viewer) = console_viewer.take() {
             let _ = viewer.kill().await;
             let _ = viewer.wait().await;
@@ -1254,7 +1539,6 @@ async fn spawn_managed_server(
         .map_err(|error| LaunchError::Prepare(format!("create process ownership job: {error}")))?;
     let console_log_path = log_directory.join("server.log");
     let stderr_log_path = log_directory.join("sns-service.stderr.log");
-    let mut server_command = ServerCommand::new(node_executable);
     let (stdout_logs, stderr_logs) = if show_server_console {
         // Node writes to a fresh log for this launch. A console-subsystem
         // PowerShell viewer tails that log in a new console, so output is both
@@ -1280,24 +1564,20 @@ async fn spawn_managed_server(
         )?));
         (vec![combined.clone(), stdout], vec![combined, stderr])
     };
-    server_command
-        .args([
+    // Node always owns a hidden console so CTRL_C_EVENT can reach it for a
+    // graceful shutdown. Visible-console mode uses a separate PowerShell
+    // viewer that tails server.log instead of sharing Node's console.
+    let mut server = ServerProcess::spawn_hidden_console(
+        node_executable,
+        [
             "--experimental-strip-types",
             "src/index.ts",
             "--configPath",
             SERVER_CONFIG_ARGUMENT,
-        ])
-        .current_dir(server_directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Pipes are always redirected; even visible-console mode uses a separate
-    // PowerShell viewer that tails the log file. Node itself must therefore
-    // never allocate its own console window.
-    server_command.creation_flags(crate::CREATE_NO_WINDOW);
-    let mut server = server_command
-        .spawn()
-        .map_err(|error| LaunchError::Prepare(format!("start SpaceNinjaServer: {error}")))?;
+        ],
+        server_directory,
+    )
+    .map_err(|error| LaunchError::Prepare(format!("start SpaceNinjaServer: {error}")))?;
     let Some(server_handle) = server.raw_handle() else {
         let _ = server.kill().await;
         let _ = server.wait().await;
@@ -1313,10 +1593,10 @@ async fn spawn_managed_server(
         )));
     }
     let mut log_pumps = Vec::new();
-    if let Some(stdout) = server.stdout.take() {
+    if let Some(stdout) = server.take_stdout() {
         log_pumps.push(tokio::spawn(pump_reader_to_logs(stdout, stdout_logs)));
     }
-    if let Some(stderr) = server.stderr.take() {
+    if let Some(stderr) = server.take_stderr() {
         log_pumps.push(tokio::spawn(pump_reader_to_logs(stderr, stderr_logs)));
     }
     let console_viewer = if show_server_console {
@@ -1442,7 +1722,7 @@ pub(crate) fn spawn_console_viewer(
 }
 
 async fn await_server(
-    server: &mut ServerChild,
+    server: &mut ServerProcess,
     client: &reqwest::Client,
     http_endpoint: &str,
     timeout: Duration,
@@ -1677,6 +1957,17 @@ mod tests {
             .stderr(Stdio::null())
             .creation_flags(crate::CREATE_NO_WINDOW);
         command.spawn().expect("long-lived synthetic process")
+    }
+
+    fn powershell_executable() -> std::path::PathBuf {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
     }
 
     fn write_synthetic_instance(
@@ -2380,6 +2671,188 @@ mod tests {
         launch.stop().await;
         wait_until_process_exits(server_pid).await;
         wait_until_process_exits(viewer_pid).await;
+    }
+
+    #[test]
+    fn graceful_server_shutdown_timeout_is_five_seconds() {
+        assert_eq!(
+            super::GRACEFUL_SERVER_SHUTDOWN_TIMEOUT,
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn hidden_console_process_is_invisible_and_feeds_combined_server_log() {
+        let root = tempdir().expect("tempdir");
+        let probe_script = root.path().join("console-probe.ps1");
+        std::fs::write(
+            &probe_script,
+            r#"Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class OpenWfHiddenConsoleProbe {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+'@
+$handle = [OpenWfHiddenConsoleProbe]::GetConsoleWindow()
+[Console]::Out.WriteLine('console_present=' + ($handle -ne [IntPtr]::Zero))
+[Console]::Out.WriteLine('console_visible=' + [OpenWfHiddenConsoleProbe]::IsWindowVisible($handle))
+[Console]::Out.Flush()
+[Console]::Error.WriteLine('stderr_probe=ok')
+[Console]::Error.Flush()
+"#,
+        )
+        .unwrap();
+        let powershell = powershell_executable();
+        let script_argument = probe_script.to_string_lossy().into_owned();
+        let mut process = super::ServerProcess::spawn_hidden_console(
+            &powershell,
+            [
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script_argument.as_str(),
+            ],
+            root.path(),
+        )
+        .expect("spawn hidden-console probe");
+        let stdout = process.take_stdout().expect("stdout pipe");
+        let stderr = process.take_stderr().expect("stderr pipe");
+
+        let combined_path = root.path().join("server.log");
+        let stdout_path = root.path().join("sns-service.stdout.log");
+        let stderr_path = root.path().join("sns-service.stderr.log");
+        let combined = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::log_rotation::RotatingLog::open(&combined_path).unwrap(),
+        ));
+        let stdout_log = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::log_rotation::RotatingLog::open(&stdout_path).unwrap(),
+        ));
+        let stderr_log = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::log_rotation::RotatingLog::open(&stderr_path).unwrap(),
+        ));
+        let stdout_pump = tokio::spawn(crate::log_rotation::pump_reader_to_logs(
+            stdout,
+            vec![combined.clone(), stdout_log],
+        ));
+        let stderr_pump = tokio::spawn(crate::log_rotation::pump_reader_to_logs(
+            stderr,
+            vec![combined, stderr_log],
+        ));
+
+        let exit = tokio::time::timeout(Duration::from_secs(10), process.wait())
+            .await
+            .expect("hidden-console probe must finish")
+            .expect("wait for hidden-console probe");
+        assert_eq!(exit.code(), Some(0));
+        let stdout_result = tokio::time::timeout(Duration::from_secs(2), stdout_pump)
+            .await
+            .expect("stdout pump must finish")
+            .expect("stdout pump task");
+        stdout_result.expect("stdout pump result");
+        let stderr_result = tokio::time::timeout(Duration::from_secs(2), stderr_pump)
+            .await
+            .expect("stderr pump must finish")
+            .expect("stderr pump task");
+        stderr_result.expect("stderr pump result");
+
+        let combined_text = std::fs::read_to_string(&combined_path).unwrap();
+        assert!(
+            combined_text.contains("console_present=True"),
+            "{combined_text}"
+        );
+        assert!(
+            combined_text.contains("console_visible=False"),
+            "hidden console must not be visible: {combined_text}"
+        );
+        assert!(combined_text.contains("stderr_probe=ok"), "{combined_text}");
+        let stdout_text = std::fs::read_to_string(&stdout_path).unwrap();
+        let stderr_text = std::fs::read_to_string(&stderr_path).unwrap();
+        assert!(stdout_text.contains("console_visible=False"));
+        assert!(!stdout_text.contains("stderr_probe"));
+        assert!(stderr_text.contains("stderr_probe=ok"));
+        assert!(!stderr_text.contains("console_visible"));
+    }
+
+    #[tokio::test]
+    async fn graceful_server_shutdown_succeeds_when_child_exits_on_signal() {
+        let root = tempdir().expect("tempdir");
+        let marker = root.path().join("exit.signal");
+        let wait_script = root.path().join("wait-for-exit.ps1");
+        std::fs::write(
+            &wait_script,
+            r#"$deadline = (Get-Date).AddSeconds(15)
+while (-not (Test-Path -LiteralPath $env:OPENWF_TEST_EXIT_MARKER)) {
+    if ((Get-Date) -ge $deadline) { exit 9 }
+    Start-Sleep -Milliseconds 20
+}
+exit 0
+"#,
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new(powershell_executable());
+        command
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&wait_script)
+            .env("OPENWF_TEST_EXIT_MARKER", &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW);
+        let child = command
+            .spawn()
+            .expect("spawn child that exits when signalled");
+        let child_pid = child.id().expect("child pid");
+        let launch = super::test_server_only_launch(child);
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(8),
+            launch.stop_with_server_shutdown(Duration::from_secs(5), move |pid| {
+                assert_eq!(pid, child_pid);
+                std::fs::write(&marker, b"exit").expect("write exit signal marker");
+                Ok(crate::hidden_console::CtrlCStatus::Sent)
+            }),
+        )
+        .await
+        .expect("graceful stop must be bounded");
+        assert_eq!(outcome, super::ServerShutdownOutcome::Graceful);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "child must exit within the graceful shutdown budget"
+        );
+        wait_until_process_exits(child_pid).await;
+    }
+
+    #[tokio::test]
+    async fn graceful_server_shutdown_timeout_falls_back_to_job_termination_without_hanging() {
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let launch = super::test_server_only_launch(server);
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            launch.stop_with_server_shutdown(Duration::from_millis(150), |_pid| {
+                Ok(crate::hidden_console::CtrlCStatus::Sent)
+            }),
+        )
+        .await
+        .expect("forced fallback must finish without hanging");
+        assert_eq!(outcome, super::ServerShutdownOutcome::Forced);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout fallback must drop the job and return promptly"
+        );
+        wait_until_process_exits(server_pid).await;
     }
 
     #[cfg(windows)]

@@ -355,6 +355,14 @@ p {
     border-color 120ms ease;
 }
 
+.sidebar-link-wide {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  height: 34px;
+  gap: 7px;
+  font-size: 11px;
+}
+
 .sidebar-link svg {
   width: 15px;
   height: 15px;

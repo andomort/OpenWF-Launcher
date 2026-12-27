@@ -19,6 +19,7 @@ mod external_links;
 mod file_ops;
 pub mod firewall;
 pub mod generic_install;
+mod hidden_console;
 mod http_limits;
 pub mod install_readiness;
 pub mod install_service;

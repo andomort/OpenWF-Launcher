@@ -78,6 +78,12 @@ const SIDEBAR_LINKS: ReadonlyArray<{
   accessibleLabel: string;
 }> = [
   {
+    target: "launcherGuide",
+    label: "Guide",
+    tooltip: "Open https://github.com/andomort/OpenWF-Launcher/blob/main/GUIDE.md",
+    accessibleLabel: "Open the OpenWF-Launcher guide in your default browser",
+  },
+  {
     target: "openwfWebsite",
     label: "OpenWF",
     tooltip: "Open https://openwf.io/",
@@ -94,12 +100,6 @@ const SIDEBAR_LINKS: ReadonlyArray<{
     label: "GitHub",
     tooltip: "Open https://github.com/andomort/OpenWF-Launcher",
     accessibleLabel: "Open the OpenWF-Launcher GitHub repository in your default browser",
-  },
-  {
-    target: "launcherGuide",
-    label: "Guide",
-    tooltip: "Open https://github.com/andomort/OpenWF-Launcher/blob/main/GUIDE.md",
-    accessibleLabel: "Open the OpenWF-Launcher guide in your default browser",
   },
 ];
 
@@ -879,7 +879,11 @@ export default function App() {
               <button
                 type="button"
                 key={link.target}
-                className="sidebar-link"
+                className={
+                  link.target === "launcherGuide"
+                    ? "sidebar-link sidebar-link-wide"
+                    : "sidebar-link"
+                }
                 title={link.tooltip}
                 aria-label={link.accessibleLabel}
                 onClick={() => openSidebarLink(link.target)}
