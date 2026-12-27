@@ -32,12 +32,12 @@ const FIREWALL_QUERY_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $filtersByRule = @{}
-foreach ($filter in @(Get-NetFirewallApplicationFilter)) {
+foreach ($filter in @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue)) {
     $id = [string]$filter.InstanceID
     if (-not $filtersByRule.ContainsKey($id)) { $filtersByRule[$id] = [System.Collections.ArrayList]::new() }
     [void]$filtersByRule[$id].Add($filter)
 }
-foreach ($rule in @(Get-NetFirewallRule -Direction Inbound -Enabled True)) {
+foreach ($rule in @(Get-NetFirewallRule -Direction Inbound -Enabled True -ErrorAction SilentlyContinue)) {
     $id = [string]$rule.InstanceID
     if (-not $filtersByRule.ContainsKey($id)) { continue }
     $profile = [string]$rule.Profile
@@ -1161,6 +1161,17 @@ mod tests {
             .is_err(),
             "unsafe node paths must be rejected before constructing cmd parameters"
         );
+    }
+
+    #[test]
+    fn firewall_query_suppresses_empty_rule_collection_errors() {
+        assert!(
+            super::FIREWALL_QUERY_SCRIPT
+                .contains("Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue")
+        );
+        assert!(super::FIREWALL_QUERY_SCRIPT.contains(
+            "Get-NetFirewallRule -Direction Inbound -Enabled True -ErrorAction SilentlyContinue"
+        ));
     }
 
     #[test]

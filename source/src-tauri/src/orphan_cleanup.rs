@@ -98,6 +98,31 @@ fn sweep_children(parent: &Path, report: &mut OrphanSweepReport) {
 pub fn sweep_idle_orphans(root: &Path) -> OrphanSweepReport {
     let mut report = OrphanSweepReport::default();
     let layout = LauncherLayout::new(root);
+    if crate::paths::validate_root_path(root).is_err() {
+        return report;
+    }
+    let launcher_dir_safe = match fs::symlink_metadata(layout.launcher_dir()) {
+        Ok(metadata) => {
+            metadata.file_type().is_dir()
+                && !crate::file_ops::is_forbidden_link_reparse(&layout.launcher_dir(), &metadata)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return report,
+        Err(_) => false,
+    };
+    if !launcher_dir_safe {
+        return report;
+    }
+    match fs::symlink_metadata(layout.cache_dir()) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_dir()
+                || crate::file_ops::is_forbidden_link_reparse(&layout.cache_dir(), &metadata)
+            {
+                return report;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return report,
+    }
     sweep_children(&layout.generic_inspect_cache_dir(), &mut report);
     sweep_children(&layout.work_dir(), &mut report);
     let _ = layout.cleanup_empty_work();
@@ -172,6 +197,7 @@ pub async fn sweep_startup_orphans_if_idle(
 mod tests {
     use super::{sweep_idle_orphans, sweep_startup_orphans_if_idle};
     use crate::jobs::JobManager;
+    use crate::layout::LauncherLayout;
     use crate::session_service::{AppPaths, SessionManager};
     use std::fs;
     use std::path::Path;
@@ -182,6 +208,17 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn make_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "create junction fixture");
     }
 
     #[test]
@@ -310,5 +347,71 @@ mod tests {
         let report = sweep_startup_orphans_if_idle(&configured, &jobs, &sessions).await;
         assert_eq!(report.removed, 1);
         assert!(!scratch.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_sweep_rejects_intermediate_ancestor_and_launcher_reparse_points() {
+        let temp = tempdir().unwrap();
+
+        let real_parent = temp.path().join("real-parent");
+        let rooted = real_parent.join("launcher-root");
+        seed(&rooted, "Launcher/work/runtime/old/file", b"work");
+        seed(&rooted, "Launcher/cache/generic-inspect/old/file", b"cache");
+        let linked_parent = temp.path().join("linked-parent");
+        make_junction(&linked_parent, &real_parent);
+        let report = sweep_idle_orphans(&linked_parent.join("launcher-root"));
+        assert_eq!(report.removed, 0);
+        assert!(rooted.join("Launcher/work/runtime/old/file").is_file());
+        assert!(
+            rooted
+                .join("Launcher/cache/generic-inspect/old/file")
+                .is_file()
+        );
+        fs::remove_dir(&linked_parent).unwrap();
+
+        let cache_root = temp.path().join("cache-root");
+        let cache_layout = LauncherLayout::new(&cache_root);
+        seed(&cache_root, "Launcher/work/runtime/old/file", b"work");
+        let outside_cache = temp.path().join("outside-cache");
+        fs::create_dir_all(outside_cache.join("generic-inspect").join("victim")).unwrap();
+        fs::write(outside_cache.join("generic-inspect/victim/file"), b"victim").unwrap();
+        fs::create_dir_all(outside_cache.join("patches")).unwrap();
+        fs::write(outside_cache.join("patches/patch.7z.mega.part"), b"victim").unwrap();
+        fs::create_dir_all(cache_layout.launcher_dir()).unwrap();
+        let cache_link = cache_layout.cache_dir();
+        make_junction(&cache_link, &outside_cache);
+        let report = sweep_idle_orphans(&cache_root);
+        assert_eq!(report.removed, 0);
+        assert!(outside_cache.join("generic-inspect/victim/file").is_file());
+        assert!(outside_cache.join("patches/patch.7z.mega.part").is_file());
+        assert!(
+            cache_root.join("Launcher/work/runtime/old/file").is_file(),
+            "cache validation must happen before work is swept"
+        );
+        fs::remove_dir(&cache_link).unwrap();
+
+        let launcher_root = temp.path().join("launcher-root");
+        let outside_launcher = temp.path().join("outside-launcher");
+        fs::create_dir_all(outside_launcher.join("cache/generic-inspect/victim")).unwrap();
+        fs::write(
+            outside_launcher.join("cache/generic-inspect/victim/file"),
+            b"victim",
+        )
+        .unwrap();
+        fs::create_dir_all(outside_launcher.join("work/runtime/old")).unwrap();
+        fs::write(outside_launcher.join("work/runtime/old/file"), b"work").unwrap();
+        fs::create_dir_all(&launcher_root).unwrap();
+        let launcher_link = LauncherLayout::new(&launcher_root).launcher_dir();
+        make_junction(&launcher_link, &outside_launcher);
+        let report = sweep_idle_orphans(&launcher_root);
+        assert_eq!(report.removed, 0);
+        assert!(
+            outside_launcher
+                .join("cache/generic-inspect/victim/file")
+                .is_file()
+        );
+        assert!(outside_launcher.join("work/runtime/old/file").is_file());
+        fs::remove_dir(&launcher_link).unwrap();
     }
 }

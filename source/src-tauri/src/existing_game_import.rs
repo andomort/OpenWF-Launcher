@@ -116,6 +116,18 @@ fn validate_source_path(
             false,
         ));
     }
+    let source_prefix = if source_key.ends_with('\\') {
+        source_key.clone()
+    } else {
+        format!("{source_key}\\")
+    };
+    if root_key.starts_with(&source_prefix) {
+        return Err(existing_game_error(
+            "existing_game_source_protected",
+            "Choose a Warframe folder that does not contain the OpenWF launcher root. The launcher root itself and its folders cannot be imported.",
+            false,
+        ));
+    }
     for protected in PROTECTED_LAUNCHER_FOLDERS {
         let base = format!("{root_key}\\{}", protected.to_ascii_lowercase());
         if source_key == base || source_key.starts_with(&format!("{base}\\")) {
@@ -2039,6 +2051,7 @@ pub async fn start_existing_game_import(
 mod tests {
     use super::{
         ExistingGameCandidate, execute_existing_game_import, inspect_existing_game_folder_in_root,
+        resolve_existing_game_source,
     };
     use crate::installed_manifest::{INSTALL_KIND_EXISTING_GAME, load_manifest};
     use crate::user_install_import::{ImportToolInput, SideloadRunner, UserImportContext, policy};
@@ -2322,6 +2335,40 @@ mod tests {
             inspect_existing_game_folder_in_root(&launcher, &link, &[]).expect_err("reparse root");
         assert_eq!(error.code, "existing_game_source_reparse");
         fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn inspection_and_import_refuse_sources_containing_the_launcher_root() {
+        let temp = tempdir().unwrap();
+        let wrapper = temp.path().join("wrapper");
+        let launcher = wrapper.join("launcher");
+        fs::create_dir_all(&launcher).unwrap();
+        fs::write(wrapper.join("Warframe.x64.exe"), b"exe").unwrap();
+
+        let error = inspect_existing_game_folder_in_root(&launcher, &wrapper, &[])
+            .expect_err("a source containing the launcher root must be refused");
+        assert_eq!(error.code, "existing_game_source_protected");
+        let error = resolve_existing_game_source(&launcher, &wrapper)
+            .expect_err("source resolution must refuse an ancestor of the launcher root");
+        assert_eq!(error.code, "existing_game_source_protected");
+
+        let import_context = context(&launcher);
+        let runner = RecordingSideloadRunner {
+            calls: RefCell::new(Vec::new()),
+        };
+        let error = execute_existing_game_import(
+            &launcher,
+            None,
+            &wrapper,
+            "44.1.4.1",
+            "ancestor-op-1",
+            &import_context,
+            &crate::install_service::NoopInstallObserver,
+            &runner,
+        )
+        .expect_err("import must refuse an ancestor of the launcher root");
+        assert_eq!(error.code, "existing_game_source_protected");
+        assert!(runner.calls.borrow().is_empty());
     }
 
     #[test]

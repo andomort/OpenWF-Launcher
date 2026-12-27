@@ -208,11 +208,13 @@ fn normalize_quick_server_host(value: &str) -> Result<String, ClientConfigError>
     let without_scheme = strip_leading_scheme(trimmed);
     let host = without_scheme.trim_end_matches('/');
     let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let is_ip_address = host.parse::<IpAddr>().is_ok();
     if !host.is_ascii()
         || host.chars().any(|character| {
             character.is_whitespace()
                 || character.is_control()
-                || matches!(character, '"' | '\'' | '/' | '\\' | ':' | '@' | '?' | '#')
+                || matches!(character, '"' | '\'' | '/' | '\\' | '@' | '?' | '#')
+                || (character == ':' && !is_ip_address)
         })
     {
         return Err(ClientConfigError::InvalidSetting(
@@ -979,6 +981,10 @@ mod tests {
             ("HtTpS://Play.Example.Test///", "Play.Example.Test"),
             ("localhost", "localhost"),
             ("http://localhost/", "localhost"),
+            ("::1", "::1"),
+            ("  http://::1/  ", "::1"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("https://::ffff:192.0.2.1///", "::ffff:192.0.2.1"),
             ("", "127.0.0.1"),
             ("   ", "127.0.0.1"),
             ("http://", "127.0.0.1"),
@@ -1011,6 +1017,9 @@ mod tests {
             "http://host/path/",
             "host:8080",
             "https://host:8080/",
+            "[::1]",
+            "::1%eth0",
+            "::1:garbage",
             "user@host",
             "host?query",
             "host#fragment",
@@ -1078,6 +1087,33 @@ mod tests {
         assert_eq!(read.server_host, "26.1.2.3");
         assert_eq!(read.http_port, 18080);
         assert_eq!(read.https_port, 18443);
+    }
+
+    #[test]
+    fn quick_settings_accept_bare_ipv6_host_on_read_and_save() {
+        use super::{ClientQuickSettings, merge_client_quick_settings, read_client_quick_settings};
+
+        let original = br#"{"server_host":"::1","http_port":18080,"https_port":18443}"#;
+        let settings = read_client_quick_settings(Some(original)).unwrap();
+        assert_eq!(settings.server_host, "::1");
+        let desired = ClientQuickSettings {
+            server_host: "2001:db8::10".to_owned(),
+            ..ClientQuickSettings::default()
+        };
+        let merged = merge_client_quick_settings(Some(original), &desired).unwrap();
+        assert!(merged.changed);
+        let saved: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
+        assert_eq!(saved["server_host"], "2001:db8::10");
+        assert_eq!(
+            read_client_quick_settings(Some(&merged.bytes))
+                .unwrap()
+                .server_host,
+            "2001:db8::10"
+        );
+        assert!(
+            read_client_quick_settings(Some(br#"{"server_host":"[::1]:8080"}"#)).is_err(),
+            "IPv6-like host with an embedded port must still be rejected"
+        );
     }
 
     #[test]

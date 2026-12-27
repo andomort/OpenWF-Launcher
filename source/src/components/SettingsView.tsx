@@ -834,6 +834,7 @@ export function SettingsView({
       setExistingDatabaseDialog({ candidates, selectedIndex: 0 });
     } catch (caught) {
       setError(normalizeError(caught));
+      revealSettingsTop();
     } finally {
       setDataActionBusy(false);
     }

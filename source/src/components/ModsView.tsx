@@ -748,6 +748,10 @@ export function ModsView({
     const current = visibleLoadout;
     if (!current) return;
     const missing = new Set(modIds);
+    for (const conflict of current.conflicts) {
+      if (conflict.code !== "missing_library_mod") continue;
+      for (const id of conflict.modIds) missing.add(id);
+    }
     void applyLoadout({
       enabledModIds: current.enabledModIds.filter((id) => !missing.has(id)),
       autoStartScriptIds: current.autoStartScriptIds.filter((id) => !missing.has(id)),

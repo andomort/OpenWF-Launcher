@@ -112,6 +112,35 @@ interface ClosePrompt {
   kind: "session" | "job";
   job: JobView | null;
   canCloseAnyway: boolean;
+  serverOnly: boolean;
+  serverManaged: boolean;
+}
+
+function closePromptCopy(prompt: ClosePrompt): { title: string; description: string } {
+  if (prompt.kind === "job") {
+    return {
+      title: "A download or install is still running. Pause/cancel it and exit?",
+      description:
+        "OpenWF will let the active job pause safely, or cancel an import, before closing.",
+    };
+  }
+  if (prompt.serverOnly) {
+    return {
+      title: "SpaceNinjaServer is still running. Stop the server and exit?",
+      description: "OpenWF will stop SpaceNinjaServer cleanly before closing.",
+    };
+  }
+  if (prompt.serverManaged) {
+    return {
+      title: "Warframe and SpaceNinjaServer are still running. Stop the session and exit?",
+      description:
+        "OpenWF will stop the game and local server cleanly before closing so saves are not interrupted.",
+    };
+  }
+  return {
+    title: "Warframe is still running. Stop the game and exit?",
+    description: "OpenWF will stop the game cleanly before closing so saves are not interrupted.",
+  };
 }
 
 interface VersionLocalState {
@@ -381,12 +410,20 @@ export default function App() {
             kind: session.running ? "session" : "job",
             job: activeJob,
             canCloseAnyway: false,
+            serverOnly: session.running && session.session?.serverOnly === true,
+            serverManaged: session.running && session.session?.serverManaged === true,
           });
         } catch (caught) {
           if (disposed) return;
           event.preventDefault();
           setCloseError(normalizeError(caught).message);
-          setClosePrompt({ kind: "job", job: null, canCloseAnyway: true });
+          setClosePrompt({
+            kind: "job",
+            job: null,
+            canCloseAnyway: true,
+            serverOnly: false,
+            serverManaged: false,
+          });
         } finally {
           closeCheckInFlightRef.current = false;
         }
@@ -834,6 +871,7 @@ export default function App() {
           : view === "config"
             ? "Server, services, and per-build Bootstrapper settings."
             : "Runtime, updates, storage, and diagnostics.";
+  const closeGuardCopy = closePrompt ? closePromptCopy(closePrompt) : null;
 
   return (
     <DisplayUnitsContext.Provider value={displayUnitsContext}>
@@ -1202,14 +1240,10 @@ export default function App() {
           closeDisabled={closeBusy}
         >
           <h2 id="close-guard-title">
-            {closePrompt.kind === "session"
-              ? "Warframe and SpaceNinjaServer are still running. Stop the session and exit?"
-              : "A download or install is still running. Pause/cancel it and exit?"}
+            {closeGuardCopy?.title}
           </h2>
           <p id="close-guard-description">
-            {closePrompt.kind === "session"
-              ? "OpenWF will stop the game and local server cleanly before closing so saves are not interrupted."
-              : "OpenWF will let the active job pause safely, or cancel an import, before closing."}
+            {closeGuardCopy?.description}
           </p>
           {closeError ? (
             <div className="mods-dialog-error" role="alert">

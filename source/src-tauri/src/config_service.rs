@@ -546,6 +546,7 @@ fn config_init_error(
 /// the normal runtime template path only when a complete runtime is installed.
 fn prepare_server_config_file(root: &Path) -> Result<PathBuf, SessionCommandError> {
     let code = "server_config_file_unsafe_path";
+    inspect_config_directory(&LauncherLayout::new(root).core_dir(), "OpenWF-Core", code)?;
     let data_root = server_data::server_data_root(root);
     let path = data_root.join("config.json");
     if inspect_config_directory(&data_root, "OpenWF-Core\\ServerData", code)?
@@ -832,6 +833,7 @@ fn open_config_in_default_editor(_path: &Path) -> Result<(), SessionCommandError
 
 fn existing_server_config_path(root: &Path) -> Result<Option<PathBuf>, SessionCommandError> {
     let code = "server_config_file_unsafe_path";
+    inspect_config_directory(&LauncherLayout::new(root).core_dir(), "OpenWF-Core", code)?;
     let data_root = server_data::server_data_root(root);
     let path = data_root.join("config.json");
     if inspect_config_directory(&data_root, "OpenWF-Core\\ServerData", code)?
@@ -998,8 +1000,9 @@ pub async fn open_instance_mod_folder(
 #[cfg(test)]
 mod tests {
     use super::{
-        prepare_client_config_file, prepare_server_config_file, resolve_mod_folder,
-        save_client_settings_in_root, save_server_settings_in_root, update_ports_in_root,
+        existing_server_config_path, prepare_client_config_file, prepare_server_config_file,
+        resolve_mod_folder, save_client_settings_in_root, save_server_settings_in_root,
+        update_ports_in_root,
     };
     use crate::layout::LauncherLayout;
     use crate::server_data::{
@@ -1427,6 +1430,39 @@ mod tests {
         );
         assert!(!outside_instance.join("OpenWF").exists());
         std::fs::remove_dir(&linked_instance).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn server_config_rejects_reparse_openwf_core_before_inspecting_server_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside_core = temp.path().join("outside-core");
+        let outside_data = outside_core.join("ServerData");
+        std::fs::create_dir_all(&outside_data).unwrap();
+        let marker = b"{\"outside\":true}";
+        std::fs::write(outside_data.join("config.json"), marker).unwrap();
+        let core = root.join("OpenWF-Core");
+        make_junction(&core, &outside_core);
+
+        assert_eq!(
+            prepare_server_config_file(&root)
+                .expect_err("OpenWF-Core junction must be refused before ServerData")
+                .code,
+            "server_config_file_unsafe_path"
+        );
+        assert_eq!(
+            existing_server_config_path(&root)
+                .expect_err("OpenWF-Core junction must be refused before config.json")
+                .code,
+            "server_config_file_unsafe_path"
+        );
+        assert_eq!(
+            std::fs::read(outside_data.join("config.json")).unwrap(),
+            marker
+        );
+        std::fs::remove_dir(&core).unwrap();
     }
 
     #[test]

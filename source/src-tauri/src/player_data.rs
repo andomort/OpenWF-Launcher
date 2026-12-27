@@ -1811,6 +1811,48 @@ fn measure_database_directory(
     })
 }
 
+fn path_key_is_same_or_descendant(candidate: &str, ancestor: &str) -> bool {
+    if candidate == ancestor {
+        return true;
+    }
+    let prefix = if ancestor.ends_with('\\') {
+        ancestor.to_owned()
+    } else {
+        format!("{ancestor}\\")
+    };
+    candidate.starts_with(&prefix)
+}
+
+fn database_path_conflict(launcher_root: &Path, folder_path: &Path) -> Option<&'static str> {
+    let source_key = crate::user_install_import::path_for_compare(folder_path);
+    let active_key =
+        crate::user_install_import::path_for_compare(&active_database_path(launcher_root));
+    let server_data_key =
+        crate::user_install_import::path_for_compare(&server_data_root(launcher_root));
+    for (protected_key, label) in [
+        (&active_key, "OpenWF-Core\\ServerData\\database"),
+        (&server_data_key, "OpenWF-Core\\ServerData"),
+    ] {
+        if path_key_is_same_or_descendant(&source_key, protected_key)
+            || path_key_is_same_or_descendant(protected_key, &source_key)
+        {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn database_import_protected_error(label: &str, folder_path: &Path) -> PlayerDataError {
+    database_import_error(
+        "player_data_import_protected",
+        format!(
+            "Choose the existing database outside OpenWF's active {label} folder. A folder that contains or sits inside OpenWF's active player data cannot be imported."
+        ),
+        false,
+    )
+    .with_detail(folder_path.display().to_string())
+}
+
 fn validate_database_source_root(
     launcher_root: &Path,
     folder_path: &Path,
@@ -1857,16 +1899,8 @@ fn validate_database_source_root(
             false,
         ));
     }
-    let active_key =
-        crate::user_install_import::path_for_compare(&active_database_path(launcher_root));
-    let source_key = crate::user_install_import::path_for_compare(folder_path);
-    if source_key == active_key || source_key.starts_with(&format!("{active_key}\\")) {
-        return Err(database_import_error(
-            "player_data_import_protected",
-            "Choose the existing database outside OpenWF's active OpenWF-Core\\ServerData\\database folder.",
-            false,
-        )
-        .with_detail(folder_path.display().to_string()));
+    if let Some(label) = database_path_conflict(launcher_root, folder_path) {
+        return Err(database_import_protected_error(label, folder_path));
     }
     Ok(())
 }
@@ -1875,6 +1909,9 @@ fn find_existing_database_candidates(
     launcher_root: &Path,
     picked_folder: &Path,
 ) -> Result<Vec<(PathBuf, String)>, PlayerDataError> {
+    if let Some(label) = database_path_conflict(launcher_root, picked_folder) {
+        return Err(database_import_protected_error(label, picked_folder));
+    }
     let direct_marker = is_mongodb_database_directory(picked_folder).map_err(|error| {
         database_import_error(
             "player_data_import_source_invalid",
@@ -1886,8 +1923,6 @@ fn find_existing_database_candidates(
     if direct_marker {
         return Ok(vec![(picked_folder.to_path_buf(), ".".to_owned())]);
     }
-    let active_key =
-        crate::user_install_import::path_for_compare(&active_database_path(launcher_root));
     let mut found = Vec::new();
     let mut pending = VecDeque::from([(picked_folder.to_path_buf(), 0_usize)]);
     let mut visited_entries = 0_usize;
@@ -1936,8 +1971,7 @@ fn find_existing_database_candidates(
             if name.eq_ignore_ascii_case("node_modules") {
                 continue;
             }
-            let path_key = crate::user_install_import::path_for_compare(&path);
-            if path_key == active_key || path_key.starts_with(&format!("{active_key}\\")) {
+            if database_path_conflict(launcher_root, &path).is_some() {
                 continue;
             }
             let marker = is_mongodb_database_directory(&path).map_err(|error| {
@@ -2155,8 +2189,10 @@ pub(crate) fn import_player_data_database_in_root(
     root: &Path,
     source_dir: &Path,
 ) -> Result<PlayerDataStatus, PlayerDataError> {
-    let (source_files, source_bytes) = validate_database_import_source(root, source_dir)?;
     let layout = LauncherLayout::new(root);
+    let core = layout.core_dir();
+    regular_or_missing_directory(&core, "OpenWF-Core")?;
+    let (source_files, source_bytes) = validate_database_import_source(root, source_dir)?;
     let server_data = server_data_root(root);
     let active_database = layout.server_database_dir();
     let server_data_exists = regular_or_missing_directory(&server_data, "OpenWF-Core\\ServerData")?;
@@ -2193,19 +2229,6 @@ pub(crate) fn import_player_data_database_in_root(
         source_bytes.saturating_add(active_bytes),
         "import a player database",
     )?;
-    let previous_usage = load_usage(root)?;
-    let backup = if active_entries {
-        Some(create_snapshot_copy(
-            root,
-            "before_database_import",
-            "Before database import".to_owned(),
-            None,
-            previous_usage.as_ref(),
-        )?)
-    } else {
-        None
-    };
-    let core = layout.core_dir();
     if !regular_or_missing_directory(&core, "OpenWF-Core")? {
         fs::create_dir_all(&core).map_err(|error| {
             database_import_error(
@@ -2268,6 +2291,18 @@ pub(crate) fn import_player_data_database_in_root(
             false,
         ));
     }
+    let previous_usage = load_usage(root)?;
+    let backup = if active_entries {
+        Some(create_snapshot_copy(
+            root,
+            "before_database_import",
+            "Before database import".to_owned(),
+            None,
+            previous_usage.as_ref(),
+        )?)
+    } else {
+        None
+    };
     if !server_data_exists {
         fs::create_dir_all(&server_data).map_err(|error| {
             database_import_error(
@@ -3300,6 +3335,122 @@ mod tests {
             .expect_err("reparse root must be refused");
         assert_eq!(error.code, "player_data_import_reparse");
         fs::remove_dir(&link_root).unwrap();
+    }
+
+    #[test]
+    fn database_import_refuses_sources_containing_active_player_data() {
+        let temp = tempdir().unwrap();
+        let wrapper = temp.path().join("wrapper");
+        let launcher = wrapper.join("launcher");
+        fs::create_dir_all(&launcher).unwrap();
+        seed_active(&launcher, "old-data");
+        for source in [
+            wrapper.clone(),
+            launcher.clone(),
+            launcher.join("OpenWF-Core"),
+            server_data_root(&launcher),
+        ] {
+            let direct_error = find_existing_database_candidates(&launcher, &source)
+                .expect_err("direct database root scan must refuse active-data ancestors");
+            assert_eq!(direct_error.code, "player_data_import_protected");
+            let error = import_player_data_database_in_root(&launcher, &source)
+                .expect_err("a source containing active player data must be refused");
+            assert_eq!(
+                error.code,
+                "player_data_import_protected",
+                "source {}",
+                source.display()
+            );
+        }
+        assert!(
+            list_saved(&launcher).unwrap().is_empty(),
+            "refused imports must not leave a Before database import backup"
+        );
+        assert_eq!(
+            fs::read(active_database_path(&launcher).join("collection.wt")).unwrap(),
+            b"old-data"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn database_import_refuses_reparse_openwf_core_before_backup() {
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        fs::create_dir_all(&launcher).unwrap();
+        let outside_core = temp.path().join("outside-core");
+        let outside_data = outside_core.join("ServerData");
+        write_external_database(
+            &outside_data.join("database"),
+            "storage.bson",
+            b"outside-bson",
+            b"outside-data",
+        );
+        fs::write(outside_data.join("config.json"), b"{\"outside\":true}\n").unwrap();
+        let core = launcher.join("OpenWF-Core");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&core)
+            .arg(&outside_core)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction fixture must be created");
+        let source = temp.path().join("external-db");
+        write_external_database(&source, "storage.bson", b"new-bson", b"new-data");
+
+        let error = import_player_data_database_in_root(&launcher, &source)
+            .expect_err("an OpenWF-Core junction must be refused");
+        assert_eq!(error.code, "player_data_import_failed");
+        assert!(
+            list_saved(&launcher).unwrap().is_empty(),
+            "unsafe OpenWF-Core must be rejected before writing backups"
+        );
+        assert_eq!(
+            fs::read(outside_data.join("database").join("collection.wt")).unwrap(),
+            b"outside-data"
+        );
+        assert_eq!(
+            fs::read(outside_data.join("config.json")).unwrap(),
+            b"{\"outside\":true}\n"
+        );
+        fs::remove_dir(&core).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn database_import_staging_failure_leaves_no_backup_or_staging() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = tempdir().unwrap();
+        let launcher = temp.path().join("launcher");
+        seed_active(&launcher, "old-data");
+        let source = temp.path().join("external-db");
+        write_external_database(&source, "storage.bson", b"new-bson", b"new-data");
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(source.join("storage.bson"))
+            .unwrap();
+
+        let error = import_player_data_database_in_root(&launcher, &source)
+            .expect_err("a locked source file must fail staging");
+        assert_eq!(error.code, "player_data_import_failed");
+        assert!(
+            list_saved(&launcher).unwrap().is_empty(),
+            "staging must fail before a Before database import backup is written"
+        );
+        assert_eq!(
+            fs::read(active_database_path(&launcher).join("collection.wt")).unwrap(),
+            b"old-data"
+        );
+        let leftovers: Vec<String> = fs::read_dir(LauncherLayout::new(&launcher).core_dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".ServerData.database-import-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leaked: {leftovers:?}");
+        drop(locked);
     }
 
     #[tokio::test]

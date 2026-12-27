@@ -39,6 +39,7 @@ import {
   openInstanceFolder,
   openLocalWebUi,
   pauseJob,
+  pickExistingDatabaseFolder,
   pickUserInstallFolder,
   quickRepairInstance,
   removeInstalled,
@@ -413,7 +414,7 @@ export function PlayView({
   }, [active, refreshKey, reload]);
 
   useEffect(() => {
-    if (!active || session.running) return;
+    if (!active || (session.running && session.session?.serverOnly !== true)) return;
     let stopped = false;
     const check = async () => {
       if (liveCheckInFlightRef.current) return;
@@ -440,7 +441,7 @@ export function PlayView({
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [active, session.running]);
+  }, [active, session.running, session.session?.serverOnly]);
 
   useEffect(() => {
     if (!active || !session.running) return;
@@ -773,7 +774,7 @@ export function PlayView({
     setExistingDatabaseError(null);
     setExistingDatabasePicking(true);
     try {
-      const folderPath = await pickUserInstallFolder();
+      const folderPath = await pickExistingDatabaseFolder();
       if (!folderPath) return;
       const databaseCandidates = await inspectExistingDatabaseFolder(folderPath);
       if (databaseCandidates.length === 0) return;

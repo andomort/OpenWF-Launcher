@@ -31,7 +31,7 @@ use crate::server_data::SERVER_CONFIG_ARGUMENT;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 pub const GRACEFUL_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSOLE_VIEWER_SCRIPT: &str = r#"param([Parameter(Mandatory=$true)][string]$LogPath)
-$Host.UI.RawUI.WindowTitle = 'SpaceNinjaServer - OpenWF'
+$Host.UI.RawUI.WindowTitle = 'SpaceNinjaServer Live Log (closing does not stop server)'
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -53,7 +53,7 @@ $writer.AutoFlush = $true
 $escape = [char]27
 $position = [long]0
 try {
-    $writer.WriteLine('SpaceNinjaServer stdout/stderr (live log)')
+    $writer.WriteLine('SpaceNinjaServer live log (closing this window does not stop the server; use Stop server in OpenWF-Launcher)')
     while ($true) {
         try {
             $file = [System.IO.FileStream]::new(
@@ -302,7 +302,7 @@ async fn graceful_shutdown_server_with<F>(
     signal: F,
 ) -> ServerShutdownOutcome
 where
-    F: FnOnce(u32) -> io::Result<CtrlCStatus>,
+    F: FnOnce(u32) -> io::Result<CtrlCStatus> + Send + 'static,
 {
     match server.try_wait() {
         Ok(Some(_)) => return ServerShutdownOutcome::Graceful,
@@ -321,9 +321,9 @@ where
         return ServerShutdownOutcome::Forced;
     };
     let pid_text = pid.to_string();
-    let signalled = match signal(pid) {
-        Ok(CtrlCStatus::Sent) => true,
-        Ok(CtrlCStatus::SkippedLauncherHasConsole) => {
+    let signalled = match tokio::task::spawn_blocking(move || signal(pid)).await {
+        Ok(Ok(CtrlCStatus::Sent)) => true,
+        Ok(Ok(CtrlCStatus::SkippedLauncherHasConsole)) => {
             crate::launcher_log::record_process(
                 "INFO",
                 "server.graceful_shutdown_skipped",
@@ -331,6 +331,15 @@ where
                     ("pid", pid_text.as_str()),
                     ("reason", "launcher_has_console"),
                 ],
+            );
+            false
+        }
+        Ok(Err(error)) => {
+            let detail = error.to_string();
+            crate::launcher_log::record_process(
+                "WARN",
+                "server.graceful_shutdown_signal_failed",
+                &[("pid", pid_text.as_str()), ("error", detail.as_str())],
             );
             false
         }
@@ -393,7 +402,7 @@ async fn shutdown_server_with<F>(
     signal: F,
 ) -> ServerShutdownOutcome
 where
-    F: FnOnce(u32) -> io::Result<CtrlCStatus>,
+    F: FnOnce(u32) -> io::Result<CtrlCStatus> + Send + 'static,
 {
     let outcome = graceful_shutdown_server_with(server, timeout, signal).await;
     // Drop the ownership job only after the graceful wait has finished. The
@@ -413,6 +422,9 @@ pub struct ManagedLaunch {
     /// server job lets "Stop game (keep server)" terminate only Warframe.
     game_job: Option<ProcessJob>,
     server: Option<ServerProcess>,
+    /// Stable process id captured when the server handle was created, even
+    /// after the child has exited and its handle no longer reports an id.
+    server_process_id: Option<u32>,
     /// PowerShell Get-Content viewer for the server log in visible-console mode.
     console_viewer: Option<ServerChild>,
     /// Live combined server output log used by the console viewer.
@@ -445,7 +457,7 @@ impl ManagedLaunch {
     }
 
     pub fn server_pid(&self) -> Option<u32> {
-        self.server.as_ref().and_then(|server| server.id())
+        self.server_process_id
     }
 
     /// True when this launch owns a bundled SpaceNinjaServer process.
@@ -507,6 +519,14 @@ impl ManagedLaunch {
         game_running && server_running
     }
 
+    /// True when this launch owns a SpaceNinjaServer child that has not exited.
+    pub fn server_running(&mut self) -> bool {
+        match self.server.as_mut() {
+            Some(server) => matches!(server.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
     /// True once the game child we own has exited, even if its server tree is
     /// still alive. This is the trigger for automatic session cleanup.
     pub fn game_exited(&mut self) -> bool {
@@ -540,7 +560,7 @@ impl ManagedLaunch {
         signal: F,
     ) -> ServerShutdownOutcome
     where
-        F: FnOnce(u32) -> io::Result<CtrlCStatus>,
+        F: FnOnce(u32) -> io::Result<CtrlCStatus> + Send + 'static,
     {
         let ManagedLaunch {
             game,
@@ -668,6 +688,7 @@ impl ManagedLaunch {
         let game_job = std::mem::replace(&mut self._job, started._job);
         self.game_job = Some(game_job);
         self.server = started.server.take();
+        self.server_process_id = started.server_process_id;
         self.console_viewer = started.console_viewer.take();
         self.console_log_path = started.console_log_path.take();
         self.http_port = started.http_port;
@@ -701,7 +722,10 @@ impl ManagedLaunch {
         self.game_exit_code = None;
         self.profile_directory = PathBuf::new();
         self.started_at = std::time::Instant::now();
-        self.ensure_console_viewer_with(spawn_viewer)
+        if let Err(error) = self.ensure_console_viewer_with(spawn_viewer) {
+            self.record_console_viewer_restart_failure(&error);
+        }
+        Ok(())
     }
 
     pub(crate) async fn stop_game_and_keep_server(&mut self) -> Result<(), LaunchError> {
@@ -722,6 +746,7 @@ pub(crate) fn test_managed_launch<S: Into<ServerProcess>>(
         .assign(game.as_raw_handle())
         .expect("assign test game process");
     let job = ProcessJob::kill_on_close().expect("test server job");
+    let server_process_id = server.id();
     job.assign(server.raw_handle().expect("test server handle"))
         .expect("assign test server process");
     if let Some(viewer) = &viewer {
@@ -732,6 +757,7 @@ pub(crate) fn test_managed_launch<S: Into<ServerProcess>>(
         game: Some(game),
         game_job: Some(game_job),
         server: Some(server),
+        server_process_id,
         console_viewer: viewer,
         console_log_path: None,
         profile_directory: PathBuf::from("test-profile"),
@@ -758,6 +784,7 @@ pub(crate) fn test_client_only_launch(game: GameChild) -> ManagedLaunch {
         game: Some(game),
         game_job: None,
         server: None,
+        server_process_id: None,
         console_viewer: None,
         console_log_path: None,
         profile_directory: PathBuf::from("test-profile"),
@@ -778,6 +805,7 @@ pub(crate) fn test_client_only_launch(game: GameChild) -> ManagedLaunch {
 #[cfg(test)]
 pub(crate) fn test_server_only_launch<S: Into<ServerProcess>>(server: S) -> ManagedLaunch {
     let server = server.into();
+    let server_process_id = server.id();
     let job = ProcessJob::kill_on_close().expect("test process job");
     job.assign(server.raw_handle().expect("test server handle"))
         .expect("assign test server process");
@@ -785,6 +813,7 @@ pub(crate) fn test_server_only_launch<S: Into<ServerProcess>>(server: S) -> Mana
         game: None,
         game_job: None,
         server: Some(server),
+        server_process_id,
         console_viewer: None,
         console_log_path: None,
         profile_directory: PathBuf::new(),
@@ -1273,6 +1302,7 @@ pub async fn launch_local_with_options(
             game: Some(game),
             game_job: None,
             server: None,
+            server_process_id: None,
             console_viewer: None,
             console_log_path: None,
             profile_directory: profile_directory.to_owned(),
@@ -1368,10 +1398,12 @@ pub async fn launch_local_with_options(
         }
     };
 
+    let server_process_id = started.server.id();
     Ok(ManagedLaunch {
         game: Some(game),
         game_job: Some(game_job),
         server: Some(started.server),
+        server_process_id,
         console_viewer: started.console_viewer,
         console_log_path: Some(started.console_log_path),
         profile_directory: profile_directory.to_owned(),
@@ -1447,10 +1479,12 @@ pub async fn launch_server_only_with_options(
         options.show_server_console,
     )
     .await?;
+    let server_process_id = started.server.id();
     Ok(ManagedLaunch {
         game: None,
         game_job: None,
         server: Some(started.server),
+        server_process_id,
         console_viewer: started.console_viewer,
         console_log_path: Some(started.console_log_path),
         profile_directory: PathBuf::new(),
@@ -2738,6 +2772,75 @@ mod tests {
             super::GRACEFUL_SERVER_SHUTDOWN_TIMEOUT,
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn console_viewer_header_clarifies_closing_does_not_stop_the_server() {
+        assert!(
+            super::CONSOLE_VIEWER_SCRIPT
+                .contains("SpaceNinjaServer Live Log (closing does not stop server)")
+        );
+        assert!(super::CONSOLE_VIEWER_SCRIPT.contains(
+            "closing this window does not stop the server; use Stop server in OpenWF-Launcher"
+        ));
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_signal_runs_on_blocking_worker() {
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let launch = super::test_server_only_launch(server);
+        let caller_thread = std::thread::current().id();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            launch.stop_with_server_shutdown(Duration::from_millis(50), move |signaled| {
+                assert_eq!(signaled, server_pid);
+                assert_ne!(
+                    std::thread::current().id(),
+                    caller_thread,
+                    "request_ctrl_c must not block the async worker thread"
+                );
+                Ok(crate::hidden_console::CtrlCStatus::Sent)
+            }),
+        )
+        .await
+        .expect("shutdown must be bounded");
+        assert_eq!(outcome, super::ServerShutdownOutcome::Forced);
+        wait_until_process_exits(server_pid).await;
+    }
+
+    #[tokio::test]
+    async fn stop_game_keep_server_logs_viewer_restart_failure_without_returning_error() {
+        let root = tempdir().expect("tempdir");
+        let log_path = root.path().join("server.log");
+        std::fs::write(&log_path, b"").unwrap();
+        let game = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("long-lived synthetic game");
+        let game_pid = game.id();
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let mut launch =
+            super::test_attached_game_launch(game, server, None, Some(log_path.clone()));
+        launch
+            .stop_game_and_keep_server_with(|_log_directory, _requested_log, _job| {
+                Err(super::LaunchError::Prepare(
+                    "simulated console viewer restart failure".to_owned(),
+                ))
+            })
+            .await
+            .expect("viewer restart failure after stopping the game must be non-fatal");
+        assert_eq!(launch.game_pid(), None);
+        assert!(launch.server_only());
+        assert_eq!(launch.server_pid(), Some(server_pid));
+        assert_eq!(launch.console_viewer_pid(), None);
+        assert!(process_listed(server_pid));
+        wait_until_process_exits(game_pid).await;
+        launch.stop().await;
+        wait_until_process_exits(server_pid).await;
     }
 
     #[tokio::test]

@@ -677,6 +677,35 @@ fn is_safe_regular_file(path: &Path, metadata: &fs::Metadata) -> bool {
 }
 
 fn ensure_safe_patch_directory(directory: &Path) -> Result<(), MegaDownloadError> {
+    for ancestor in directory.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_dir()
+                    || crate::file_ops::is_forbidden_link_reparse(ancestor, &metadata)
+                {
+                    return Err(MegaDownloadError::new(
+                        "mega_destination_invalid",
+                        format!(
+                            "Mega patch folder is not a safe regular directory: {}",
+                            ancestor.display()
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(MegaDownloadError::new(
+                    "mega_destination_invalid",
+                    format!(
+                        "Could not inspect Mega patch folder {}: {error}",
+                        ancestor.display()
+                    ),
+                    false,
+                ));
+            }
+        }
+    }
     fs::create_dir_all(directory).map_err(|error| {
         MegaDownloadError::new(
             "mega_io_failed",
@@ -687,29 +716,27 @@ fn ensure_safe_patch_directory(directory: &Path) -> Result<(), MegaDownloadError
             true,
         )
     })?;
-    for ancestor in directory.ancestors() {
-        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
-            MegaDownloadError::new(
-                "mega_destination_invalid",
-                format!(
-                    "Could not inspect Mega patch folder {}: {error}",
-                    ancestor.display()
-                ),
-                false,
-            )
-        })?;
-        if !metadata.file_type().is_dir()
-            || crate::file_ops::is_forbidden_link_reparse(ancestor, &metadata)
-        {
-            return Err(MegaDownloadError::new(
-                "mega_destination_invalid",
-                format!(
-                    "Mega patch folder is not a safe regular directory: {}",
-                    ancestor.display()
-                ),
-                false,
-            ));
-        }
+    let metadata = fs::symlink_metadata(directory).map_err(|error| {
+        MegaDownloadError::new(
+            "mega_destination_invalid",
+            format!(
+                "Could not inspect Mega patch folder {}: {error}",
+                directory.display()
+            ),
+            false,
+        )
+    })?;
+    if !metadata.file_type().is_dir()
+        || crate::file_ops::is_forbidden_link_reparse(directory, &metadata)
+    {
+        return Err(MegaDownloadError::new(
+            "mega_destination_invalid",
+            format!(
+                "Mega patch folder is not a safe regular directory: {}",
+                directory.display()
+            ),
+            false,
+        ));
     }
     Ok(())
 }
@@ -1538,8 +1565,8 @@ mod tests {
     use super::{
         MAX_MEGA_DOWNLOAD_BYTES, MAX_PATCH_DOWNLOAD_BYTES, MegaFileLink, PATCH_CHUNK_SIZE,
         PATCH_PARALLEL_THRESHOLD, PATCH_WORKERS, download_from_api,
-        download_patch_archive_from_api, redirect_target_is_allowed, validate_direct_download_url,
-        validate_mega_size, validate_patch_size,
+        download_patch_archive_from_api, ensure_safe_patch_directory, redirect_target_is_allowed,
+        validate_direct_download_url, validate_mega_size, validate_patch_size,
     };
     use crate::cancel::CancelFlag;
     use aes::Aes128;
@@ -2291,5 +2318,31 @@ mod tests {
         assert!(started.load(Ordering::SeqCst));
         assert!(!destination.exists());
         assert!(!temp.path().join("patch.7z.mega.part").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_patch_directory_rejects_ancestor_junction_before_creating_directories() {
+        let temp = tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let link = temp.path().join("linked");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "junction fixture must be created");
+
+        let requested = link.join("nested").join("patch");
+        let error = ensure_safe_patch_directory(&requested)
+            .expect_err("an ancestor junction must be rejected");
+        assert_eq!(error.code, "mega_destination_invalid");
+        assert!(
+            !outside.join("nested").exists(),
+            "validation must happen before create_dir_all writes through the junction"
+        );
+        fs::remove_dir(&link).unwrap();
     }
 }

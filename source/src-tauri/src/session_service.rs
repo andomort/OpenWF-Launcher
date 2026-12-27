@@ -466,6 +466,7 @@ impl SessionManager {
             Stop,
         }
         let mut stop_pair = None;
+        let mut keep_server_pair = None;
         {
             let mut state = self.lock_state();
             let action = match &mut *state {
@@ -479,7 +480,7 @@ impl SessionManager {
                     } else if expected_pid.is_none_or(|pid| launch.game_pid() == Some(pid))
                         && launch.game_exited()
                     {
-                        if launch.keep_server_after_game_exit() {
+                        if launch.keep_server_after_game_exit() && launch.server_running() {
                             ReapAction::KeepServer
                         } else {
                             ReapAction::Stop
@@ -496,19 +497,8 @@ impl SessionManager {
                 ReapAction::None => {}
                 ReapAction::KeepServer => {
                     match std::mem::replace(&mut *state, SessionState::Idle) {
-                        SessionState::Active(instance_id, mut launch) => {
-                            let exit_code = launch.game_exit_code().flatten();
-                            let uptime = launch.game_uptime();
-                            if exit_code != Some(0) || uptime < Duration::from_secs(30) {
-                                crate::launcher_log::record_game_early_exit(
-                                    &instance_id,
-                                    exit_code,
-                                    uptime.as_millis(),
-                                );
-                            }
-                            launch.transition_to_server_only_after_game_exit();
-                            *state =
-                                SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launch);
+                        SessionState::Active(instance_id, launch) => {
+                            keep_server_pair = Some((instance_id, launch));
                         }
                         _ => unreachable!("active state was checked above"),
                     }
@@ -520,6 +510,32 @@ impl SessionManager {
                     _ => unreachable!("active state was checked above"),
                 },
             }
+        }
+        if let Some((instance_id, mut launch)) = keep_server_pair {
+            let exit_code = launch.game_exit_code().flatten();
+            let uptime = launch.game_uptime();
+            if exit_code != Some(0) || uptime < Duration::from_secs(30) {
+                crate::launcher_log::record_game_early_exit(
+                    &instance_id,
+                    exit_code,
+                    uptime.as_millis(),
+                );
+            }
+            launch.transition_to_server_only_after_game_exit();
+            let mut launch = Some(launch);
+            {
+                let mut state = self.lock_state();
+                if matches!(&*state, SessionState::Idle) {
+                    *state = SessionState::Active(
+                        SERVER_ONLY_SESSION_ID.to_owned(),
+                        launch.take().expect("kept server launch"),
+                    );
+                }
+            }
+            if let Some(launch) = launch {
+                launch.stop().await;
+            }
+            return None;
         }
         let (instance_id, mut launch) = stop_pair?;
         let exit_code = launch.game_exit_code().flatten();
@@ -536,17 +552,42 @@ impl SessionManager {
         Some(view)
     }
 
+    /// Reap a standalone server-only session only when it still owns the
+    /// expected SpaceNinjaServer process. Background watchers use this so an
+    /// old watcher can never clear a newer standalone session.
+    pub(crate) async fn reap_server_only_if_exited(
+        &self,
+        expected_server_pid: u32,
+    ) -> Option<SessionView> {
+        let stop_pair = {
+            let mut state = self.lock_state();
+            let should_stop = match &mut *state {
+                SessionState::Active(instance_id, launch)
+                    if instance_id == SERVER_ONLY_SESSION_ID && launch.server_only() =>
+                {
+                    launch.server_pid() == Some(expected_server_pid) && !launch.is_running()
+                }
+                _ => false,
+            };
+            if should_stop {
+                match std::mem::replace(&mut *state, SessionState::Idle) {
+                    SessionState::Active(instance_id, launch) => Some((instance_id, launch)),
+                    _ => unreachable!("active server-only state was checked above"),
+                }
+            } else {
+                None
+            }
+        };
+        let (instance_id, launch) = stop_pair?;
+        let view = SessionView::from_launch(&instance_id, &launch);
+        launch.stop().await;
+        Some(view)
+    }
+
     /// Defensive reaping entry point used by status and session-guarded
     /// commands before they inspect occupancy.
     pub(crate) async fn reap_exited_game(&self) -> Option<SessionView> {
         self.reap_if_game_exited(None).await
-    }
-
-    async fn has_game_pid(&self, pid: u32) -> bool {
-        matches!(
-            &*self.lock_state(),
-            SessionState::Active(_, launch) if launch.game_pid() == Some(pid)
-        )
     }
 
     /// True while any launcher-owned session is still active. A finished game
@@ -561,6 +602,7 @@ impl SessionManager {
         !matches!(&*self.lock_state(), SessionState::Idle)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_server_only_active(&self) -> bool {
         matches!(
             &*self.lock_state(),
@@ -651,55 +693,144 @@ async fn record_manifest_launch_command(
     }
 }
 
+enum WatcherTick {
+    Continue,
+    Ended(Box<SessionView>),
+    Exit,
+}
+
+async fn poll_game_session_watcher(
+    sessions: &SessionManager,
+    watched_pid: u32,
+    expected_server_pid: &mut Option<u32>,
+) -> WatcherTick {
+    enum WatchStep {
+        Continue,
+        Game,
+        ServerOnly(Option<u32>),
+        Finished,
+    }
+    let step = {
+        let state = sessions.lock_state();
+        match &*state {
+            SessionState::Starting(_) => WatchStep::Continue,
+            SessionState::Active(_, launch) if launch.server_only() => {
+                WatchStep::ServerOnly(launch.server_pid())
+            }
+            SessionState::Active(_, launch) if launch.game_pid() == Some(watched_pid) => {
+                WatchStep::Game
+            }
+            SessionState::Idle | SessionState::Stopping(_) | SessionState::Active(_, _) => {
+                WatchStep::Finished
+            }
+        }
+    };
+    match step {
+        WatchStep::Continue => WatcherTick::Continue,
+        WatchStep::Finished => WatcherTick::Exit,
+        WatchStep::Game => match sessions.reap_if_game_exited(Some(watched_pid)).await {
+            Some(ended) => WatcherTick::Ended(Box::new(ended)),
+            None => WatcherTick::Continue,
+        },
+        WatchStep::ServerOnly(pid) => {
+            let Some(pid) = pid else {
+                return WatcherTick::Exit;
+            };
+            if let Some(expected) = *expected_server_pid {
+                if expected != pid {
+                    return WatcherTick::Exit;
+                }
+            } else {
+                *expected_server_pid = Some(pid);
+            }
+            match sessions.reap_server_only_if_exited(pid).await {
+                Some(ended) => WatcherTick::Ended(Box::new(ended)),
+                None => WatcherTick::Continue,
+            }
+        }
+    }
+}
+
+async fn poll_server_only_session_watcher(
+    sessions: &SessionManager,
+    expected_server_pid: u32,
+) -> WatcherTick {
+    let step = {
+        let state = sessions.lock_state();
+        match &*state {
+            SessionState::Starting(_) => 0_u8,
+            SessionState::Active(instance_id, launch)
+                if instance_id == SERVER_ONLY_SESSION_ID
+                    && launch.server_only()
+                    && launch.server_pid() == Some(expected_server_pid) =>
+            {
+                1_u8
+            }
+            SessionState::Idle | SessionState::Stopping(_) | SessionState::Active(_, _) => 2_u8,
+        }
+    };
+    match step {
+        0 => WatcherTick::Continue,
+        1 => match sessions
+            .reap_server_only_if_exited(expected_server_pid)
+            .await
+        {
+            Some(ended) => WatcherTick::Ended(Box::new(ended)),
+            None => WatcherTick::Continue,
+        },
+        _ => WatcherTick::Exit,
+    }
+}
+
 fn spawn_game_session_watcher(app: AppHandle, sessions: Arc<SessionManager>, watched_pid: u32) {
     tokio::spawn(async move {
+        let mut expected_server_pid: Option<u32> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if let Some(ended) = sessions.reap_if_game_exited(Some(watched_pid)).await {
-                let _ = app.emit("session-ended", &ended);
-                break;
-            }
-            if sessions.has_game_pid(watched_pid).await {
-                continue;
-            }
-            // An attached game returns the session to standalone server-only
-            // mode; keep watching so an exited server still clears the slot.
-            if !sessions.is_server_only_active() {
-                break;
-            }
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Some(ended) = sessions.reap_if_game_exited(None).await {
-                    let _ = app.emit("session-ended", &ended);
+            match poll_game_session_watcher(&sessions, watched_pid, &mut expected_server_pid).await
+            {
+                WatcherTick::Continue => continue,
+                WatcherTick::Ended(ended) => {
+                    let _ = app.emit("session-ended", ended.as_ref());
                     break;
                 }
-                if !sessions.is_server_only_active() {
-                    break;
-                }
+                WatcherTick::Exit => break,
             }
-            break;
         }
     });
 }
 
-fn spawn_server_only_session_watcher(app: AppHandle, sessions: Arc<SessionManager>) {
+fn spawn_server_only_session_watcher(
+    app: AppHandle,
+    sessions: Arc<SessionManager>,
+    expected_server_pid: u32,
+) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let belongs = matches!(
-                &*sessions.lock_state(),
-                SessionState::Active(id, launch)
-                    if id == SERVER_ONLY_SESSION_ID && launch.server_only()
-            );
-            if !belongs {
-                break;
-            }
-            if let Some(ended) = sessions.reap_if_game_exited(None).await {
-                let _ = app.emit("session-ended", &ended);
-                break;
+            match poll_server_only_session_watcher(&sessions, expected_server_pid).await {
+                WatcherTick::Continue => continue,
+                WatcherTick::Ended(ended) => {
+                    let _ = app.emit("session-ended", ended.as_ref());
+                    break;
+                }
+                WatcherTick::Exit => break,
             }
         }
     });
+}
+
+fn spawn_watcher_for_rollback(app: AppHandle, sessions: Arc<SessionManager>) {
+    let game_pid = {
+        let state = sessions.lock_state();
+        match &*state {
+            SessionState::Active(_, launch) if !launch.server_only() => launch.game_pid(),
+            _ => None,
+        }
+    };
+    if let Some(game_pid) = game_pid {
+        spawn_game_session_watcher(app, sessions, game_pid);
+    }
 }
 
 fn ensure_no_external_live_warframe(root: &Path) -> Result<(), SessionCommandError> {
@@ -1697,6 +1828,27 @@ where
             launched.stop().await;
             return Err(session_state_changed_error());
         };
+        if !existing.is_running() {
+            let existing = guard
+                .disarm_and_take()
+                .expect("exited client-only launch remains owned");
+            drop(existing);
+            let view = SessionView::from_launch(SERVER_ONLY_SESSION_ID, &launched);
+            let reservation_still_mine = {
+                let state = sessions.lock_state();
+                matches!(&*state, SessionState::Starting(id) if id == &session_id)
+            };
+            if !reservation_still_mine {
+                launched.stop().await;
+                return Err(session_state_changed_error());
+            }
+            {
+                let mut state = sessions.lock_state();
+                debug_assert!(matches!(&*state, SessionState::Starting(id) if id == &session_id));
+                *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launched);
+            }
+            return Ok(ServerStartOutcome::Standalone(view));
+        }
         if let Err(error) = existing.attach_started_server(launched) {
             return Err(launch_error_to_command(error));
         }
@@ -1814,14 +1966,33 @@ pub async fn start_server_only(
             .await
             .map_err(launch_error_to_command)
         })
-        .await?;
+        .await;
 
         match outcome {
-            ServerStartOutcome::Standalone(view) => {
-                spawn_server_only_session_watcher(app.clone(), session_manager);
+            Ok(ServerStartOutcome::Standalone(view)) => {
+                if let Some(server_pid) = view.server_pid {
+                    spawn_server_only_session_watcher(
+                        app.clone(),
+                        Arc::clone(&session_manager),
+                        server_pid,
+                    );
+                }
                 Ok(view)
             }
-            ServerStartOutcome::Attached(view) => Ok(view),
+            Ok(ServerStartOutcome::Attached(view)) => {
+                if let Some(game_pid) = view.game_pid {
+                    spawn_game_session_watcher(
+                        app.clone(),
+                        Arc::clone(&session_manager),
+                        game_pid,
+                    );
+                }
+                Ok(view)
+            }
+            Err(error) => {
+                spawn_watcher_for_rollback(app.clone(), Arc::clone(&session_manager));
+                Err(error)
+            }
         }
     }
     .await;
@@ -2038,14 +2209,16 @@ async fn stop_active_session(
 
 struct KeepServerStoppingGuard<'a> {
     sessions: &'a SessionManager,
+    instance_id: String,
     launch: Option<ManagedLaunch>,
     armed: bool,
 }
 
 impl<'a> KeepServerStoppingGuard<'a> {
-    fn new(sessions: &'a SessionManager, launch: ManagedLaunch) -> Self {
+    fn new(sessions: &'a SessionManager, instance_id: String, launch: ManagedLaunch) -> Self {
         Self {
             sessions,
+            instance_id,
             launch: Some(launch),
             armed: true,
         }
@@ -2074,8 +2247,8 @@ impl Drop for KeepServerStoppingGuard<'_> {
             return;
         };
         let mut state = self.sessions.lock_state();
-        if matches!(&*state, SessionState::Stopping(_)) {
-            *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launch);
+        if matches!(&*state, SessionState::Stopping(id) if id == &self.instance_id) {
+            *state = SessionState::Active(self.instance_id.clone(), launch);
         }
     }
 }
@@ -2084,9 +2257,9 @@ async fn stop_game_keep_server_on_sessions(
     sessions: &SessionManager,
 ) -> Result<SessionView, SessionCommandError> {
     sessions.reap_exited_game().await;
-    let launch = {
+    let (instance_id, launch) = {
         let mut state = sessions.lock_state();
-        match &mut *state {
+        let instance_id = match &mut *state {
             SessionState::Starting(_) => {
                 return Err(SessionCommandError::new(
                     "session_starting",
@@ -2108,7 +2281,7 @@ async fn stop_game_keep_server_on_sessions(
                     false,
                 ));
             }
-            SessionState::Active(_, launch) => {
+            SessionState::Active(instance_id, launch) => {
                 if !launch.server_managed() {
                     return Err(SessionCommandError::new(
                         "server_not_managed",
@@ -2123,18 +2296,16 @@ async fn stop_game_keep_server_on_sessions(
                         false,
                     ));
                 }
+                instance_id.clone()
             }
-        }
-        let old = std::mem::replace(
-            &mut *state,
-            SessionState::Stopping(SERVER_ONLY_SESSION_ID.to_owned()),
-        );
+        };
+        let old = std::mem::replace(&mut *state, SessionState::Stopping(instance_id.clone()));
         match old {
-            SessionState::Active(_, launch) => launch,
+            SessionState::Active(_, launch) => (instance_id, launch),
             _ => unreachable!("active state was checked above"),
         }
     };
-    let mut guard = KeepServerStoppingGuard::new(sessions, launch);
+    let mut guard = KeepServerStoppingGuard::new(sessions, instance_id, launch);
     let Some(launch) = guard.launch_mut() else {
         return Err(SessionCommandError::new(
             "session_state_changed",
@@ -2164,8 +2335,10 @@ pub async fn stop_game_keep_server(
     sessions: State<'_, Arc<SessionManager>>,
 ) -> Result<SessionView, SessionCommandError> {
     let result = stop_game_keep_server_on_sessions(sessions.inner().as_ref()).await;
-    if result.is_ok() {
-        spawn_server_only_session_watcher(app, Arc::clone(sessions.inner()));
+    if let Ok(view) = &result
+        && let Some(server_pid) = view.server_pid
+    {
+        spawn_server_only_session_watcher(app, Arc::clone(sessions.inner()), server_pid);
     }
     if let Err(error) = &result {
         crate::launcher_log::record_command_failure("stop_game_keep_server", error, &[]);
@@ -4264,6 +4437,180 @@ mod tests {
         assert!(!stopped.server_managed);
         wait_until_process_exits(game_pid).await;
         assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn watchers_survive_starting_state_and_resume_after_activation() {
+        let game = spawn_synthetic_long_lived_game();
+        let game_pid = game.id();
+        let game_launch = test_client_only_launch(game);
+        let manager = SessionManager::new();
+        let mut expected_server_pid = None;
+        *manager.lock_state() = SessionState::Starting("external-build".to_owned());
+        assert!(matches!(
+            super::poll_game_session_watcher(&manager, game_pid, &mut expected_server_pid).await,
+            super::WatcherTick::Continue
+        ));
+        *manager.lock_state() = SessionState::Active("external-build".to_owned(), game_launch);
+        assert!(matches!(
+            super::poll_game_session_watcher(&manager, game_pid, &mut expected_server_pid).await,
+            super::WatcherTick::Continue
+        ));
+        assert!(
+            process_listed(game_pid),
+            "the game watcher must remain attached after a Starting transition"
+        );
+        stop_active_session(&manager)
+            .await
+            .expect("stop the synthetic game");
+        wait_until_process_exits(game_pid).await;
+
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let server_launch = test_server_only_launch(server);
+        *manager.lock_state() = SessionState::Starting(super::SERVER_ONLY_SESSION_ID.to_owned());
+        assert!(matches!(
+            super::poll_server_only_session_watcher(&manager, server_pid).await,
+            super::WatcherTick::Continue
+        ));
+        *manager.lock_state() =
+            SessionState::Active(super::SERVER_ONLY_SESSION_ID.to_owned(), server_launch);
+        assert!(matches!(
+            super::poll_server_only_session_watcher(&manager, server_pid).await,
+            super::WatcherTick::Continue
+        ));
+        assert!(
+            process_listed(server_pid),
+            "the standalone server watcher must keep polling after Starting"
+        );
+        stop_active_session(&manager)
+            .await
+            .expect("stop the synthetic standalone server");
+        wait_until_process_exits(server_pid).await;
+    }
+
+    #[tokio::test]
+    async fn server_only_watcher_reaps_only_its_expected_server_pid() {
+        let mut command = tokio::process::Command::new("cmd");
+        command
+            .args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(crate::CREATE_NO_WINDOW);
+        let server = command.spawn().expect("short-lived synthetic server");
+        let server_pid = server.id().expect("server pid");
+        let launch = test_server_only_launch(server);
+        let manager = SessionManager::new();
+        *manager.lock_state() =
+            SessionState::Active(super::SERVER_ONLY_SESSION_ID.to_owned(), launch);
+        let mut exited = false;
+        for _ in 0..200 {
+            let running = {
+                let mut state = manager.lock_state();
+                match &mut *state {
+                    SessionState::Active(_, launch) => launch.server_running(),
+                    _ => true,
+                }
+            };
+            if !running {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(exited, "synthetic server must exit before watcher polling");
+
+        let stale_pid = server_pid.wrapping_add(1);
+        assert!(matches!(
+            super::poll_server_only_session_watcher(&manager, stale_pid).await,
+            super::WatcherTick::Exit
+        ));
+        assert!(manager.is_server_only_active());
+        assert!(
+            manager
+                .reap_server_only_if_exited(stale_pid)
+                .await
+                .is_none(),
+            "a stale watcher PID must not clear the active standalone session"
+        );
+        assert!(manager.is_server_only_active());
+
+        let ended = manager
+            .reap_server_only_if_exited(server_pid)
+            .await
+            .expect("the matching standalone server watcher reaps the exited server");
+        assert!(ended.server_only);
+        assert_eq!(ended.server_pid, Some(server_pid));
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn start_server_only_replaces_exited_client_only_game_with_standalone_server() {
+        let game = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("short-lived client-only game");
+        let game_launch = test_client_only_launch(game);
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("external-build".to_owned(), game_launch);
+        let mut exited = false;
+        for _ in 0..200 {
+            let game_exited = {
+                let mut state = manager.lock_state();
+                match &mut *state {
+                    SessionState::Active(_, launch) => launch.game_exited(),
+                    _ => false,
+                }
+            };
+            if game_exited {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            exited,
+            "synthetic game must exit before server start completes"
+        );
+
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let outcome = super::start_server_only_on_sessions(&manager, move || async move {
+            Ok(test_server_only_launch(server))
+        })
+        .await
+        .expect("standalone server must replace an already exited client-only game");
+        let view = match outcome {
+            super::ServerStartOutcome::Standalone(view) => view,
+            super::ServerStartOutcome::Attached(_) => {
+                panic!("an exited game must not receive an attached server")
+            }
+        };
+        assert_eq!(view.instance_id, super::SERVER_ONLY_SESSION_ID);
+        assert!(view.server_only);
+        assert!(view.server_managed);
+        assert_eq!(view.game_pid, None);
+        assert_eq!(view.server_pid, Some(server_pid));
+        assert!(manager.is_server_only_active());
+        {
+            let state = manager.lock_state();
+            match &*state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, super::SERVER_ONLY_SESSION_ID);
+                    assert!(launch.server_only());
+                    assert_eq!(launch.game_pid(), None);
+                    assert_eq!(launch.server_pid(), Some(server_pid));
+                }
+                _ => panic!("the started server must activate as a standalone session"),
+            }
+        }
+        assert!(process_listed(server_pid));
+        stop_active_session(&manager)
+            .await
+            .expect("stop the promoted standalone server");
+        wait_until_process_exits(server_pid).await;
     }
 
     #[test]
