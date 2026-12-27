@@ -1532,6 +1532,209 @@ fn standalone_server_launch_options() -> LaunchOptions {
     }
 }
 
+#[derive(Debug)]
+enum ServerStartOutcome {
+    Standalone(SessionView),
+    Attached(SessionView),
+}
+
+/// Keeps ownership of a running client-only game while a standalone server is
+/// being started for it. Any failure or cancellation before activation
+/// restores the original launch to the active slot with the game untouched.
+struct ServerAttachStartingGuard<'a> {
+    sessions: &'a SessionManager,
+    session_id: String,
+    launch: Option<ManagedLaunch>,
+    armed: bool,
+}
+
+impl<'a> ServerAttachStartingGuard<'a> {
+    fn new(sessions: &'a SessionManager, session_id: String, launch: ManagedLaunch) -> Self {
+        Self {
+            sessions,
+            session_id,
+            launch: Some(launch),
+            armed: true,
+        }
+    }
+
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    fn launch_mut(&mut self) -> Option<&mut ManagedLaunch> {
+        if self.armed {
+            self.launch.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn disarm_and_take(&mut self) -> Option<ManagedLaunch> {
+        self.armed = false;
+        self.launch.take()
+    }
+}
+
+impl Drop for ServerAttachStartingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(launch) = self.launch.take() else {
+            return;
+        };
+        let mut state = self.sessions.lock_state();
+        if matches!(&*state, SessionState::Starting(id) if id == &self.session_id) {
+            *state = SessionState::Active(self.session_id.clone(), launch);
+        }
+    }
+}
+
+fn session_state_changed_error() -> SessionCommandError {
+    SessionCommandError::new(
+        "session_state_changed",
+        "The server launch reservation was cleared before the session became active.",
+        true,
+    )
+}
+
+/// Reserve the session slot, run the caller's server preflight/start work, and
+/// either activate a standalone server-only session or attach the started
+/// server to a currently running client-only game session.
+async fn start_server_only_on_sessions<F, Fut>(
+    sessions: &SessionManager,
+    start_local_server: F,
+) -> Result<ServerStartOutcome, SessionCommandError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ManagedLaunch, SessionCommandError>>,
+{
+    enum Reservation {
+        Standalone(Option<ManagedLaunch>),
+        Attach {
+            session_id: String,
+            launch: ManagedLaunch,
+        },
+    }
+    enum ActiveDecision {
+        RunningClientOnly(String),
+        Stale,
+    }
+
+    // Reserve the session slot before any update, prerequisite, port, or
+    // startup work so status, stop, and close guards see a pending session.
+    let reservation = {
+        let mut state = sessions.lock_state();
+        let decision = match &mut *state {
+            SessionState::Starting(_) | SessionState::Stopping(_) => {
+                return Err(session_already_running_error());
+            }
+            SessionState::Idle => None,
+            SessionState::Active(instance_id, existing) => {
+                if existing.is_running() {
+                    if existing.server_managed() {
+                        return Err(session_already_running_error());
+                    }
+                    Some(ActiveDecision::RunningClientOnly(instance_id.clone()))
+                } else {
+                    Some(ActiveDecision::Stale)
+                }
+            }
+        };
+        match decision {
+            None => {
+                *state = SessionState::Starting(SERVER_ONLY_SESSION_ID.to_owned());
+                Reservation::Standalone(None)
+            }
+            Some(ActiveDecision::Stale) => match std::mem::replace(
+                &mut *state,
+                SessionState::Starting(SERVER_ONLY_SESSION_ID.to_owned()),
+            ) {
+                SessionState::Active(_, stale) => Reservation::Standalone(Some(stale)),
+                _ => unreachable!("active state was checked above"),
+            },
+            Some(ActiveDecision::RunningClientOnly(session_id)) => {
+                match std::mem::replace(&mut *state, SessionState::Starting(session_id.clone())) {
+                    SessionState::Active(_, launch) => Reservation::Attach { session_id, launch },
+                    _ => unreachable!("active state was checked above"),
+                }
+            }
+        }
+    };
+
+    let (mut attach_guard, mut starting, stale) = match reservation {
+        Reservation::Attach { session_id, launch } => (
+            Some(ServerAttachStartingGuard::new(sessions, session_id, launch)),
+            None,
+            None,
+        ),
+        Reservation::Standalone(stale) => (
+            None,
+            Some(StartingGuard::new(sessions, SERVER_ONLY_SESSION_ID)),
+            stale,
+        ),
+    };
+    if let Some(stale) = stale {
+        stale.stop().await;
+    }
+
+    // A failure here drops the started server launch (and its own job), while
+    // the guards below restore or clear the reserved session slot.
+    let launched = start_local_server().await?;
+
+    if let Some(mut guard) = attach_guard.take() {
+        let session_id = guard.session_id().to_owned();
+        let reservation_still_mine = {
+            let state = sessions.lock_state();
+            matches!(&*state, SessionState::Starting(id) if id == &session_id)
+        };
+        if !reservation_still_mine {
+            launched.stop().await;
+            return Err(session_state_changed_error());
+        }
+        let Some(existing) = guard.launch_mut() else {
+            launched.stop().await;
+            return Err(session_state_changed_error());
+        };
+        if let Err(error) = existing.attach_started_server(launched) {
+            return Err(launch_error_to_command(error));
+        }
+        let launch = guard
+            .disarm_and_take()
+            .expect("attached client-only launch remains owned");
+        let view = SessionView::from_launch(&session_id, &launch);
+        {
+            let mut state = sessions.lock_state();
+            debug_assert!(matches!(&*state, SessionState::Starting(id) if id == &session_id));
+            *state = SessionState::Active(session_id, launch);
+        }
+        return Ok(ServerStartOutcome::Attached(view));
+    }
+
+    let view = SessionView::from_launch(SERVER_ONLY_SESSION_ID, &launched);
+    let reservation_still_mine = {
+        let state = sessions.lock_state();
+        matches!(&*state, SessionState::Starting(id) if id == SERVER_ONLY_SESSION_ID)
+    };
+    if !reservation_still_mine {
+        launched.stop().await;
+        return Err(session_state_changed_error());
+    }
+    {
+        let mut state = sessions.lock_state();
+        debug_assert!(
+            matches!(&*state, SessionState::Starting(id) if id == SERVER_ONLY_SESSION_ID)
+        );
+        *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launched);
+    }
+    starting
+        .as_mut()
+        .expect("standalone start owns a reservation guard")
+        .disarm();
+    Ok(ServerStartOutcome::Standalone(view))
+}
+
 #[tauri::command]
 pub async fn start_server_only(
     app: AppHandle,
@@ -1547,119 +1750,79 @@ pub async fn start_server_only(
         let node = layout.node_exe();
         let server = layout.server_dir();
         let logs = layout.runtime_logs_dir();
+        let job_manager = Arc::clone(jobs.inner());
+        let session_manager = Arc::clone(sessions.inner());
 
-        // Reserve the session slot before any update, prerequisite, port, or
-        // startup work so status, stop, and close guards see a pending session.
-        let stale = {
-            let mut state = sessions.lock_state();
-            match &mut *state {
-                SessionState::Starting(_) | SessionState::Stopping(_) => {
-                    return Err(session_already_running_error());
-                }
-                SessionState::Active(_, existing) => {
-                    if existing.is_running() {
-                        return Err(session_already_running_error());
-                    }
-                    match std::mem::replace(
-                        &mut *state,
-                        SessionState::Starting(SERVER_ONLY_SESSION_ID.to_owned()),
-                    ) {
-                        SessionState::Active(_, stale) => Some(stale),
-                        _ => unreachable!("active state was checked above"),
-                    }
-                }
-                SessionState::Idle => {
-                    *state = SessionState::Starting(SERVER_ONLY_SESSION_ID.to_owned());
-                    None
-                }
+        let outcome = start_server_only_on_sessions(session_manager.as_ref(), move || async move {
+            let Ok(_maintenance_guard) = crate::update_service::MAINTENANCE_LOCK.try_lock() else {
+                return Err(launch_maintenance_busy_error());
+            };
+            if job_manager.has_active() {
+                return Err(launch_jobs_active_error());
             }
-        };
-        let mut starting =
-            StartingGuard::new(sessions.inner().as_ref(), SERVER_ONLY_SESSION_ID);
-        if let Some(stale) = stale {
-            stale.stop().await;
-        }
-        let Ok(_maintenance_guard) = crate::update_service::MAINTENANCE_LOCK.try_lock() else {
-            return Err(launch_maintenance_busy_error());
-        };
-        if jobs.has_active() {
-            return Err(launch_jobs_active_error());
-        }
 
-        // mongod needs the x64 MSVC 14.x runtime. This read-only check happens
-        // before any SpaceNinjaServer update or process start.
-        let vc_status = tokio::task::spawn_blocking(crate::vc_redist::check_vc_redist_status)
-            .await
-            .map_err(|error| {
-                SessionCommandError::new(
-                    "vc_redist_check_failed",
-                    format!(
-                        "The Visual C++ runtime check stopped unexpectedly: {error}. SpaceNinjaServer was not started."
-                    ),
+            // mongod needs the x64 MSVC 14.x runtime. This read-only check happens
+            // before any SpaceNinjaServer update or process start.
+            let vc_status =
+                tokio::task::spawn_blocking(crate::vc_redist::check_vc_redist_status)
+                    .await
+                    .map_err(|error| {
+                        SessionCommandError::new(
+                            "vc_redist_check_failed",
+                            format!(
+                                "The Visual C++ runtime check stopped unexpectedly: {error}. SpaceNinjaServer was not started."
+                            ),
+                            true,
+                        )
+                    })?;
+            if !vc_status.installed {
+                return Err(SessionCommandError::new(
+                    "vc_redist_missing",
+                    crate::vc_redist::VC_REDIST_REQUIRED_MESSAGE,
                     true,
-                )
+                ));
+            }
+            let preferences = load_preferences(&root).map_err(|error| SessionCommandError {
+                code: error.code.to_owned(),
+                message: error.message,
+                detail: error.detail,
+                retryable: error.retryable,
+                requires_elevation: false,
+                port_conflict: None,
+                missing_prerequisites: None,
             })?;
-        if !vc_status.installed {
-            return Err(SessionCommandError::new(
-                "vc_redist_missing",
-                crate::vc_redist::VC_REDIST_REQUIRED_MESSAGE,
-                true,
-            ));
-        }
-        let preferences = load_preferences(&root).map_err(|error| SessionCommandError {
-            code: error.code.to_owned(),
-            message: error.message,
-            detail: error.detail,
-            retryable: error.retryable,
-            requires_elevation: false,
-            port_conflict: None,
-            missing_prerequisites: None,
-        })?;
-        if preferences.auto_update_server {
-            let _ = crate::server_updates::update_space_ninja_server(&root).await;
-        }
-        let port_root = root.clone();
-        tokio::task::spawn_blocking(move || ensure_launch_ports_available(&port_root))
+            if preferences.auto_update_server {
+                let _ = crate::server_updates::update_space_ninja_server(&root).await;
+            }
+            let port_root = root.clone();
+            tokio::task::spawn_blocking(move || ensure_launch_ports_available(&port_root))
+                .await
+                .map_err(|error| {
+                    SessionCommandError::new(
+                        "server_port_check_failed",
+                        format!("The local port check stopped unexpectedly: {error}"),
+                        true,
+                    )
+                })??;
+            crate::launch_service::launch_server_only_with_options(
+                &server,
+                &logs,
+                &node,
+                Duration::from_secs(30),
+                standalone_server_launch_options(),
+            )
             .await
-            .map_err(|error| {
-                SessionCommandError::new(
-                    "server_port_check_failed",
-                    format!("The local port check stopped unexpectedly: {error}"),
-                    true,
-                )
-            })??;
-        let launched = crate::launch_service::launch_server_only_with_options(
-            &server,
-            &logs,
-            &node,
-            Duration::from_secs(30),
-            standalone_server_launch_options(),
-        )
-        .await
-        .map_err(launch_error_to_command)?;
-        let view = SessionView::from_launch(SERVER_ONLY_SESSION_ID, &launched);
-        let reservation_still_mine = {
-            let state = sessions.lock_state();
-            matches!(&*state, SessionState::Starting(id) if id == SERVER_ONLY_SESSION_ID)
-        };
-        if !reservation_still_mine {
-            launched.stop().await;
-            return Err(SessionCommandError::new(
-                "session_state_changed",
-                "The server launch reservation was cleared before the session became active.",
-                true,
-            ));
+            .map_err(launch_error_to_command)
+        })
+        .await?;
+
+        match outcome {
+            ServerStartOutcome::Standalone(view) => {
+                spawn_server_only_session_watcher(app.clone(), session_manager);
+                Ok(view)
+            }
+            ServerStartOutcome::Attached(view) => Ok(view),
         }
-        {
-            let mut state = sessions.lock_state();
-            debug_assert!(
-                matches!(&*state, SessionState::Starting(id) if id == SERVER_ONLY_SESSION_ID)
-            );
-            *state = SessionState::Active(SERVER_ONLY_SESSION_ID.to_owned(), launched);
-        }
-        starting.disarm();
-        spawn_server_only_session_watcher(app.clone(), Arc::clone(sessions.inner()));
-        Ok(view)
     }
     .await;
     if let Err(error) = &result {
@@ -2833,7 +2996,7 @@ mod tests {
     use crate::jobs::JobManager;
     use crate::launch_service::{
         test_attached_game_launch, test_client_only_launch, test_managed_launch,
-        test_server_only_launch,
+        test_server_only_launch, test_server_only_launch_with_viewer,
     };
     use sha2::{Digest, Sha256};
     use std::process::Stdio;
@@ -3465,6 +3628,15 @@ mod tests {
         command.spawn().expect("long-lived synthetic process")
     }
 
+    fn spawn_synthetic_long_lived_game() -> std::process::Child {
+        std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("long-lived synthetic game process")
+    }
+
     async fn wait_until_process_exits(pid: u32) {
         for _ in 0..40 {
             if !process_listed(pid) {
@@ -3898,6 +4070,199 @@ mod tests {
             .await
             .expect("stopping the restored standalone server");
         wait_until_process_exits(server_pid).await;
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn start_server_only_attaches_local_server_to_running_client_only_game() {
+        let game = spawn_synthetic_long_lived_game();
+        let game_pid = game.id();
+        let launch = test_client_only_launch(game);
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("external-build".to_owned(), launch);
+
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let viewer = spawn_synthetic_long_lived_process().await;
+        let viewer_pid = viewer.id().expect("viewer pid");
+        let outcome = super::start_server_only_on_sessions(&manager, move || async move {
+            Ok(test_server_only_launch_with_viewer(
+                server,
+                viewer,
+                std::path::PathBuf::from("test-server.log"),
+            ))
+        })
+        .await
+        .expect("standalone server must start for a running client-only game");
+
+        let view = match outcome {
+            super::ServerStartOutcome::Attached(view) => view,
+            super::ServerStartOutcome::Standalone(_) => {
+                panic!("a server started during a client-only game must attach to that session")
+            }
+        };
+        assert_eq!(view.instance_id, "external-build");
+        assert_eq!(view.game_pid, Some(game_pid));
+        assert!(view.server_managed);
+        assert!(!view.server_only);
+        assert_eq!(view.server_pid, Some(server_pid));
+        assert_eq!(view.http_port, Some(18080));
+        assert_eq!(
+            view.http_endpoint.as_deref(),
+            Some("http://127.0.0.1:18080")
+        );
+        assert_eq!(
+            view.https_endpoint.as_deref(),
+            Some("https://127.0.0.1:18444")
+        );
+        assert!(
+            process_listed(game_pid),
+            "the client-only game must stay active"
+        );
+        assert!(
+            process_listed(server_pid),
+            "the local server must be running"
+        );
+        assert!(
+            process_listed(viewer_pid),
+            "the server console viewer must be running"
+        );
+        {
+            let state = manager.lock_state();
+            match &*state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, "external-build");
+                    assert_eq!(launch.game_pid(), Some(game_pid));
+                    assert_eq!(launch.server_pid(), Some(server_pid));
+                    assert_eq!(launch.console_viewer_pid(), Some(viewer_pid));
+                    assert!(launch.server_managed());
+                    assert!(!launch.server_only());
+                    assert!(launch.keep_server_after_game_exit());
+                }
+                _ => panic!("attached session must stay active under the game instance id"),
+            }
+        }
+        assert!(manager.owned_ports().await.is_some());
+        assert_eq!(manager.active_server_managed().await, Some(true));
+
+        let stopped = stop_active_session(&manager)
+            .await
+            .expect("stopping the game and its attached server");
+        assert_eq!(stopped.game_pid, Some(game_pid));
+        assert_eq!(stopped.server_pid, Some(server_pid));
+        wait_until_process_exits(game_pid).await;
+        wait_until_process_exits(server_pid).await;
+        wait_until_process_exits(viewer_pid).await;
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn stop_game_keep_server_after_attach_stops_only_the_game() {
+        let game = spawn_synthetic_long_lived_game();
+        let game_pid = game.id();
+        let launch = test_client_only_launch(game);
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("external-build".to_owned(), launch);
+
+        let server = spawn_synthetic_long_lived_process().await;
+        let server_pid = server.id().expect("server pid");
+        let viewer = spawn_synthetic_long_lived_process().await;
+        let viewer_pid = viewer.id().expect("viewer pid");
+        super::start_server_only_on_sessions(&manager, move || async move {
+            Ok(test_server_only_launch_with_viewer(
+                server,
+                viewer,
+                std::path::PathBuf::from("test-server.log"),
+            ))
+        })
+        .await
+        .expect("attach server before stopping the game");
+
+        let kept = super::stop_game_keep_server_on_sessions(&manager)
+            .await
+            .expect("stop the game while keeping the attached server");
+        assert_eq!(kept.instance_id, super::SERVER_ONLY_SESSION_ID);
+        assert_eq!(kept.game_pid, None);
+        assert_eq!(kept.server_pid, Some(server_pid));
+        assert!(kept.server_managed);
+        assert!(kept.server_only);
+        assert_eq!(manager.active_server_managed().await, Some(true));
+        wait_until_process_exits(game_pid).await;
+        assert!(
+            process_listed(server_pid),
+            "stopping the game must not terminate the attached server"
+        );
+        assert!(
+            process_listed(viewer_pid),
+            "stopping the game must not terminate the server console viewer"
+        );
+        {
+            let state = manager.lock_state();
+            match &*state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, super::SERVER_ONLY_SESSION_ID);
+                    assert!(launch.server_only());
+                    assert_eq!(launch.game_pid(), None);
+                    assert_eq!(launch.server_pid(), Some(server_pid));
+                    assert_eq!(launch.console_viewer_pid(), Some(viewer_pid));
+                }
+                _ => panic!("keep-server stop must leave a standalone server-only session"),
+            }
+        }
+        assert!(manager.is_server_only_active());
+
+        let stopped = stop_active_session(&manager)
+            .await
+            .expect("stopping the restored standalone server");
+        assert!(stopped.server_only);
+        wait_until_process_exits(server_pid).await;
+        wait_until_process_exits(viewer_pid).await;
+        assert!(matches!(&*manager.lock_state(), SessionState::Idle));
+    }
+
+    #[tokio::test]
+    async fn failed_start_server_only_leaves_running_client_only_game_intact() {
+        let game = spawn_synthetic_long_lived_game();
+        let game_pid = game.id();
+        let launch = test_client_only_launch(game);
+        let manager = SessionManager::new();
+        *manager.lock_state() = SessionState::Active("external-build".to_owned(), launch);
+
+        let failure = super::SessionCommandError::new(
+            "server_port_in_use",
+            "A server port is already in use.",
+            true,
+        );
+        let error = super::start_server_only_on_sessions(&manager, move || async move {
+            Err::<crate::launch_service::ManagedLaunch, super::SessionCommandError>(failure)
+        })
+        .await
+        .expect_err("a failed standalone server start must surface its error");
+        assert_eq!(error.code, "server_port_in_use");
+        {
+            let mut state = manager.lock_state();
+            match &mut *state {
+                SessionState::Active(id, launch) => {
+                    assert_eq!(id, "external-build");
+                    assert_eq!(launch.game_pid(), Some(game_pid));
+                    assert!(!launch.server_managed());
+                    assert_eq!(launch.server_pid(), None);
+                    assert!(!launch.server_only());
+                    assert!(launch.is_running());
+                }
+                _ => panic!("failed server start must restore the running client-only session"),
+            }
+        }
+        assert!(
+            process_listed(game_pid),
+            "a failed server start must leave the running game untouched"
+        );
+        let stopped = stop_active_session(&manager)
+            .await
+            .expect("stop the untouched client-only game");
+        assert_eq!(stopped.game_pid, Some(game_pid));
+        assert!(!stopped.server_managed);
+        wait_until_process_exits(game_pid).await;
         assert!(matches!(&*manager.lock_state(), SessionState::Idle));
     }
 

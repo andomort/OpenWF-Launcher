@@ -497,6 +497,11 @@ export function ConfigView({
     firewall !== null &&
     firewall.checked &&
     (!firewall.privateAllowed || !firewall.publicAllowed || firewall.hasBlockRule);
+  const firewallAllGreen =
+    firewall?.checked === true &&
+    firewall.privateAllowed &&
+    firewall.publicAllowed &&
+    !firewall.hasBlockRule;
 
   useEffect(() => {
     if (!active || !sessionActive) return;
@@ -696,14 +701,14 @@ export function ConfigView({
       setServerForm(serverFormFrom(saved));
       setPorts(await checkServerPorts());
       setNotice(
-        bindingChanged && bindAddressChanged
-          ? "Server settings saved. Future launches will use the new ports, and the new bind address applies the next time SpaceNinjaServer starts."
-          : bindingChanged
-            ? "Server settings saved. Future launches will use the new ports."
-            : bindAddressChanged
-              ? "Server settings saved. The new bind address applies the next time SpaceNinjaServer starts."
-              : sessionActive
-                ? "Server settings saved. SpaceNinjaServer reloads general settings and WebUI administrators live; chat/hub services and NRS changes apply on the next launch."
+        sessionActive
+          ? "Server settings saved. SpaceNinjaServer reloads bindAddress, myAddress, general settings, WebUI administrators, and NRS live. Chat/Hub service changes and port changes apply on the next SpaceNinjaServer start."
+          : bindingChanged && bindAddressChanged
+            ? "Server settings saved. Future launches will use the new ports and bind address."
+            : bindingChanged
+              ? "Server settings saved. Future launches will use the new ports."
+              : bindAddressChanged
+                ? "Server settings saved. The new bind address applies the next time SpaceNinjaServer starts."
                 : "Server settings saved.",
       );
       onDataChanged();
@@ -1378,6 +1383,15 @@ export function ConfigView({
 
           {configSection === "server" || configSection === "services" ? (
             <div className="config-actions config-savebar">
+              <span className={`config-dirty${serverDirty ? " is-dirty" : ""}`}>
+                {!runtimeReady
+                  ? "Install the runtime in Settings first."
+                  : serverDirty
+                    ? "Unsaved server changes"
+                    : sessionActive
+                      ? "SpaceNinjaServer reloads bindAddress, myAddress, general settings, WebUI administrators, and NRS live; Chat/Hub service changes and port changes apply on the next SpaceNinjaServer start."
+                      : "Server settings are saved"}
+              </span>
               <button
                 type="submit"
                 form={`config-panel-${configSection}`}
@@ -1386,15 +1400,6 @@ export function ConfigView({
               >
                 {serverAction === "save" ? "Saving…" : "Save server settings"}
               </button>
-              <span className="config-dirty">
-                {!runtimeReady
-                  ? "Install the runtime in Settings first."
-                  : serverDirty
-                    ? "Unsaved server changes"
-                    : sessionActive
-                      ? "SpaceNinjaServer reloads general settings live; chat/hub services and NRS apply next launch."
-                      : "Server settings are saved"}
-              </span>
             </div>
           ) : null}
 
@@ -1639,6 +1644,21 @@ export function ConfigView({
                       <label className="setting-row toggle-row">
                         <span>
                           <strong>
+                            Keep Bootstrapper console open
+                          </strong>
+                          <span>Keeps the OpenWF Bootstrapper debug console open while playing.</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          checked={clientForm.keep_console_open}
+                          disabled={clientBusy}
+                          onChange={(event) => patchClient({ keep_console_open: event.target.checked })}
+                        />
+                      </label>
+                      <label className="setting-row toggle-row">
+                        <span>
+                          <strong>
                             Autologin
                           </strong>
                           <span>Uses credentials already stored by the Bootstrapper.</span>
@@ -1695,6 +1715,13 @@ export function ConfigView({
                     </div>
 
                     <div className="config-actions">
+                      <span className={`config-dirty${clientDirty ? " is-dirty" : ""}`}>
+                        {clientDirty
+                          ? `Unsaved changes for ${selectedVersion}`
+                          : sessionActive
+                            ? "Saved for the next launch; the running game keeps its current settings."
+                            : "Bootstrapper settings are saved"}
+                      </span>
                       <button
                         type="submit"
                         className="button primary"
@@ -1702,13 +1729,6 @@ export function ConfigView({
                       >
                         {clientBusy ? "Saving…" : "Save Bootstrapper settings"}
                       </button>
-                      <span className="config-dirty">
-                        {clientDirty
-                          ? `Unsaved changes for ${selectedVersion}`
-                          : sessionActive
-                            ? "Saved for the next launch; the running game keeps its current settings."
-                            : "Bootstrapper settings are saved"}
-                      </span>
                     </div>
                   </>
                 )}
@@ -1848,7 +1868,7 @@ export function ConfigView({
                     </button>
                     <button
                       type="button"
-                      className="button primary compact"
+                      className={firewallAllGreen ? "button secondary compact" : "button primary compact"}
                       disabled={!runtimeReady || firewallBusy !== null}
                       onClick={() => void allowFirewall()}
                     >
@@ -1926,6 +1946,13 @@ export function ConfigView({
                 </div>
 
                 <div className="config-actions">
+                  <span className={`config-dirty${serverDirty ? " is-dirty" : ""}`}>
+                    {!runtimeReady
+                      ? "Install the runtime first."
+                      : serverDirty
+                        ? "Unsaved host changes"
+                        : "Host settings are saved"}
+                  </span>
                   <button
                     type="submit"
                     className="button primary"
@@ -1933,13 +1960,6 @@ export function ConfigView({
                   >
                     {serverAction === "save" ? "Saving…" : "Save host settings"}
                   </button>
-                  <span className="config-dirty">
-                    {!runtimeReady
-                      ? "Install the runtime first."
-                      : serverDirty
-                        ? "Unsaved host changes"
-                        : "Host settings are saved"}
-                  </span>
                 </div>
               </form>
 
@@ -2070,6 +2090,11 @@ export function ConfigView({
                           </div>
                         </div>
                         <div className="config-actions">
+                          <span className={`config-dirty${clientDirty ? " is-dirty" : ""}`}>
+                            {clientDirty
+                              ? `Unsaved changes for ${selectedVersion}`
+                              : "Join settings are saved"}
+                          </span>
                           <button
                             type="submit"
                             className="button primary"
@@ -2077,11 +2102,6 @@ export function ConfigView({
                           >
                             {clientBusy ? "Saving…" : "Save join settings"}
                           </button>
-                          <span className="config-dirty">
-                            {clientDirty
-                              ? `Unsaved changes for ${selectedVersion}`
-                              : "Join settings are saved"}
-                          </span>
                         </div>
                       </>
                     )}

@@ -637,6 +637,48 @@ impl ManagedLaunch {
         }
     }
 
+    /// Attach a freshly started standalone SpaceNinjaServer launch to a
+    /// running client-only game session.
+    ///
+    /// The existing game ownership job is moved into `game_job` before the
+    /// server's job becomes the session job, so stopping the game later never
+    /// terminates the server. All validation happens before any mutation:
+    /// on error the client-only launch is untouched and the caller's started
+    /// server is cleaned up by its own job handle.
+    pub(crate) fn attach_started_server(
+        &mut self,
+        mut started: ManagedLaunch,
+    ) -> Result<(), LaunchError> {
+        if self.game.is_none() || self.server.is_some() {
+            return Err(LaunchError::Prepare(
+                "only a running client-only game can accept a standalone server".to_owned(),
+            ));
+        }
+        if !started.server_managed() || started.game.is_some() || started.game_job.is_some() {
+            return Err(LaunchError::Prepare(
+                "the server launch is not a standalone server-only launch".to_owned(),
+            ));
+        }
+        if self.game_job.is_some() {
+            return Err(LaunchError::Prepare(
+                "the running client-only game already has a separate ownership job".to_owned(),
+            ));
+        }
+        // Keep the game's kill-on-close job separate from the server's job.
+        let game_job = std::mem::replace(&mut self._job, started._job);
+        self.game_job = Some(game_job);
+        self.server = started.server.take();
+        self.console_viewer = started.console_viewer.take();
+        self.console_log_path = started.console_log_path.take();
+        self.http_port = started.http_port;
+        self.https_port = started.https_port;
+        self.http_endpoint = started.http_endpoint.take();
+        self.https_endpoint = started.https_endpoint.take();
+        self.log_pumps = std::mem::take(&mut started.log_pumps);
+        self.keep_server_after_game_exit = true;
+        Ok(())
+    }
+
     async fn stop_game_and_keep_server_with<F>(
         &mut self,
         spawn_viewer: F,
@@ -758,6 +800,22 @@ pub(crate) fn test_server_only_launch<S: Into<ServerProcess>>(server: S) -> Mana
         keep_server_after_game_exit: false,
         _job: job,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_server_only_launch_with_viewer<S: Into<ServerProcess>>(
+    server: S,
+    viewer: ServerChild,
+    console_log_path: PathBuf,
+) -> ManagedLaunch {
+    let mut launch = test_server_only_launch(server);
+    launch
+        ._job
+        .assign(viewer.raw_handle().expect("test viewer handle"))
+        .expect("assign test viewer process");
+    launch.console_viewer = Some(viewer);
+    launch.console_log_path = Some(console_log_path);
+    launch
 }
 
 #[cfg(test)]

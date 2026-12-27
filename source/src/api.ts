@@ -427,6 +427,7 @@ export interface ClientQuickSettings {
   fov_override: number;
   skip_mission_start_timer: boolean;
   pause_always_stops_time: boolean;
+  keep_console_open: boolean;
   autologin: boolean;
   autologin_email: string;
   disable_nrs_connection: boolean;

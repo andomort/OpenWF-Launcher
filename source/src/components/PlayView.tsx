@@ -581,7 +581,11 @@ export function PlayView({
       try {
         const next = await startServerOnly();
         setSession({ running: true, session: next });
-        setNotice("SpaceNinjaServer is running without a game client.");
+        setNotice(
+          next.gamePid != null
+            ? "SpaceNinjaServer is running and attached to the current game session."
+            : "SpaceNinjaServer is running without a game client.",
+        );
       } catch (caught) {
         const failure = normalizeError(caught);
         if (failure.code === "vc_redist_missing") {
@@ -1030,7 +1034,7 @@ export function PlayView({
           <div className="heading-actions">
             {loaded &&
             runtimeReady &&
-            !session.running &&
+            !(session.running && session.session?.serverManaged === true) &&
             job?.status !== "running" &&
             !installingPrerequisites ? (
               <button

@@ -112,6 +112,9 @@ pub struct ClientQuickSettings {
     pub fov_override: f64,
     pub skip_mission_start_timer: bool,
     pub pause_always_stops_time: bool,
+    /// Keep the Bootstrapper debug console open while playing.
+    #[serde(default)]
+    pub keep_console_open: bool,
     pub autologin: bool,
     pub autologin_email: String,
     /// Used by the official NRS-enabled Bootstrapper branch. Current 0.14.2
@@ -133,6 +136,7 @@ impl Default for ClientQuickSettings {
             fov_override: 0.0,
             skip_mission_start_timer: false,
             pause_always_stops_time: false,
+            keep_console_open: false,
             autologin: false,
             autologin_email: String::new(),
             disable_nrs_connection: false,
@@ -334,6 +338,7 @@ pub fn read_client_quick_settings(
         fov_override,
         skip_mission_start_timer: read_optional_bool(&object, "skip_mission_start_timer", false)?,
         pause_always_stops_time: read_optional_bool(&object, "pause_always_stops_time", false)?,
+        keep_console_open: read_optional_bool(&object, "keep_console_open", false)?,
         autologin: read_optional_bool(&object, "autologin", false)?,
         autologin_email: read_optional_string(&object, "autologin_email", "")?,
         disable_nrs_connection: read_optional_bool(&object, "disable_nrs_connection", false)?,
@@ -880,6 +885,81 @@ mod tests {
         assert!(read_client_quick_settings(Some(b"{not json")).is_err());
         desired.fov_override = 226.5;
         assert!(merge_client_quick_settings(Some(original), &desired).is_err());
+    }
+
+    #[test]
+    fn quick_settings_keep_console_open_defaults_to_false_when_missing() {
+        use super::{ClientQuickSettings, read_client_quick_settings};
+
+        assert!(!ClientQuickSettings::default().keep_console_open);
+        assert!(!read_client_quick_settings(None).unwrap().keep_console_open);
+        let legacy = br#"{"fallback_language":"en","manual_note":"keep"}"#;
+        assert!(
+            !read_client_quick_settings(Some(legacy))
+                .unwrap()
+                .keep_console_open
+        );
+
+        let deserialized: ClientQuickSettings = serde_json::from_str(
+            r#"{"server_host":"127.0.0.1","http_port":80,"https_port":443,"fallback_language":"en","fallback_languageVO":"en","fallback_graphicsDriver":"dx11","fallback_windowMode":-1,"fov_override":0,"skip_mission_start_timer":false,"pause_always_stops_time":false,"autologin":false,"autologin_email":"","disable_nrs_connection":false}"#,
+        )
+        .expect("older serialized settings without keep_console_open must deserialize");
+        assert!(!deserialized.keep_console_open);
+    }
+
+    #[test]
+    fn quick_settings_keep_console_open_reads_true_and_rejects_non_booleans() {
+        use super::read_client_quick_settings;
+
+        let enabled = read_client_quick_settings(Some(br#"{"keep_console_open":true}"#)).unwrap();
+        assert!(enabled.keep_console_open);
+        let disabled = read_client_quick_settings(Some(br#"{"keep_console_open":false}"#)).unwrap();
+        assert!(!disabled.keep_console_open);
+        assert!(
+            read_client_quick_settings(Some(br#"{"keep_console_open":"yes"}"#)).is_err(),
+            "keep_console_open must be a JSON boolean"
+        );
+    }
+
+    #[test]
+    fn quick_settings_keep_console_open_round_trips_and_preserves_unknown_keys() {
+        use super::{merge_client_quick_settings, read_client_quick_settings};
+
+        let original = br#"{"fallback_language":"en","manual_note":"keep","nested":{"keep":[1,true]},"autologin_password":"keep-this-hash"}"#;
+        let mut desired = read_client_quick_settings(Some(original)).unwrap();
+        assert!(!desired.keep_console_open);
+        let unchanged = merge_client_quick_settings(Some(original), &desired).unwrap();
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.bytes, original);
+
+        desired.keep_console_open = true;
+        let merged = merge_client_quick_settings(Some(original), &desired).unwrap();
+        assert!(merged.changed);
+        let value: serde_json::Value = serde_json::from_slice(&merged.bytes).unwrap();
+        assert_eq!(value["keep_console_open"], true);
+        assert_eq!(value["manual_note"], "keep");
+        assert_eq!(value["nested"], serde_json::json!({"keep": [1, true]}));
+        assert_eq!(value["autologin_password"], "keep-this-hash");
+        // Missing fields equal to their effective defaults are not inserted.
+        assert!(value.get("skip_mission_start_timer").is_none());
+        assert!(value.get("pause_always_stops_time").is_none());
+        let read_back = read_client_quick_settings(Some(&merged.bytes)).unwrap();
+        assert!(read_back.keep_console_open);
+        assert_eq!(read_back, desired);
+
+        let mut disabled = read_back;
+        disabled.keep_console_open = false;
+        let round_trip = merge_client_quick_settings(Some(&merged.bytes), &disabled).unwrap();
+        assert!(round_trip.changed);
+        let value: serde_json::Value = serde_json::from_slice(&round_trip.bytes).unwrap();
+        assert_eq!(value["keep_console_open"], false);
+        assert_eq!(value["manual_note"], "keep");
+        assert_eq!(value["nested"], serde_json::json!({"keep": [1, true]}));
+        assert_eq!(value["autologin_password"], "keep-this-hash");
+        let second_unchanged =
+            merge_client_quick_settings(Some(&round_trip.bytes), &disabled).unwrap();
+        assert!(!second_unchanged.changed);
+        assert_eq!(second_unchanged.bytes, round_trip.bytes);
     }
 
     #[test]
