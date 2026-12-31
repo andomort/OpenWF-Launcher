@@ -25,9 +25,10 @@ This is a simple guide on how to set up and use OpenWF-Launcher, including insta
    - If Windows SmartScreen pops up ("Windows protected your PC"), click **More info** then **Run anyway**. This happens because it is a community-built executable without a paid signing certificate.
 3. Choose a folder for your OpenWF games and data.
    - Pick a drive with plenty of free space (at least **100 GB free** is recommended if you plan to install a modern ~50 GB Warframe build, since files are temporarily staged during install).
-   - **Portable mode (optional):** If you put an empty file named `portable.txt` next to `openwf-launcher.exe`, the launcher keeps all of its data in that same folder instead of storing a path preference in AppData.
 4. Click **Install runtime**.
    - This downloads and sets up Node.js, MongoDB, SpaceNinjaServer, the OpenWF Bootstrapper, and the extraction tools automatically inside your chosen folder. You do not need to install Node.js or MongoDB on your PC yourself.
+
+> **Portable mode (optional):** Most people do not need this, since normally the launcher only saves one tiny JSON file in AppData (`launcher-location.json`) to remember your chosen folder path and nothing else. If you still want everything kept strictly beside `openwf-launcher.exe` (for example, on a USB or external drive), place an empty file named `portable.txt` next to `openwf-launcher.exe` before opening it for the first time.
 
 ---
 
